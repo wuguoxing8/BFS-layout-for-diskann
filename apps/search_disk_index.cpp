@@ -113,6 +113,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         new diskann::PQFlashIndex<T, LabelT>(reader, metric));
 
     int res = _pFlashIndex->load(num_threads, index_path_prefix.c_str());
+    diskann::cout << "Max degree: " << _pFlashIndex->_max_degree << std::endl;
 
     if (res != 0)
     {
@@ -262,55 +263,30 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             stats, query_num, [](const diskann::QueryStats &stats) { return stats.total_us; });
 
         auto latency_999 = diskann::get_percentile_stats<float>(
-            stats, query_num, 0.999, [](const diskann::QueryStats &stats) { return stats.total_us; });
+            stats, query_num, 0.999, [](const diskann::QueryStats &stats) { return stats.total_us; }); 
 
         auto mean_ios = diskann::get_mean_stats<uint32_t>(stats, query_num,
                                                           [](const diskann::QueryStats &stats) { return stats.n_ios; });
+        
+        auto ios_999 = diskann::get_percentile_stats<uint32_t>(stats, query_num, 0.999, 
+                                                         [](const diskann::QueryStats &stats) { return stats.n_ios; });
+        
+        auto ios_001 = diskann::get_percentile_stats<uint32_t>(stats, query_num, 0.001, 
+                                                         [](const diskann::QueryStats &stats) { return stats.n_ios; });                                                   
 
         auto mean_cpuus = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.cpu_us; });
 
         auto mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
-
-        double recall = 0;
-
-        // 读取 output_file + ".map" 并还原 new_to_old
-        const std::string map_path = index_path_prefix + ".map";
-        std::ifstream map_in(map_path);
-        if (!map_in) {
-            throw diskann::ANNException("Failed to open .map file.", -1, __FUNCSIG__, __FILE__, __LINE__);
-        }
-        else{
-            std::vector<uint32_t> new_to_old;
-            new_to_old.reserve(1000000);
-
-            uint32_t expected = 0;
-            uint64_t new_id_u64 = 0, old_id_u64 = 0;
-            while (map_in >> new_id_u64 >> old_id_u64) {
-                uint32_t new_id = (uint32_t)new_id_u64;
-                uint32_t old_id = (uint32_t)old_id_u64;
-
-                if (new_id != expected) {
-                    throw diskann::ANNException("Map file not contiguous/sorted by new_id.", -1, __FUNCSIG__, __FILE__, __LINE__);
-                }
-                new_to_old.push_back(old_id);
-                expected++;
-            }
-
-            if (!new_to_old.empty()) {
-                size_t n = std::min(query_result_ids[test_id].size(),
-                                    (size_t)query_num * (size_t)recall_at);
-                for (size_t i = 0; i < n; ++i) {
-                    uint32_t fetched_new_id = query_result_ids[test_id][i];
-                    if (fetched_new_id < new_to_old.size()) {
-                        query_result_ids[test_id][i] = new_to_old[fetched_new_id];
-                    }
-                }
-            }
-        }
         
-
+        auto io_us_999 = diskann::get_percentile_stats<float>(stats, query_num, 0.999, 
+                                                         [](const diskann::QueryStats &stats) { return stats.io_us; });
+        
+        auto io_us_001 = diskann::get_percentile_stats<float>(stats, query_num, 0.001, 
+                                                         [](const diskann::QueryStats &stats) { return stats.io_us; });                                                  
+        double recall = 0;
+    
         if (calc_recall_flag)
         {
             recall = diskann::calculate_recall((uint32_t)query_num, gt_ids, gt_dists, (uint32_t)gt_dim,
@@ -327,6 +303,13 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         }
         else
             diskann::cout << std::endl;
+
+        diskann::cout << "99.9latency: " << io_us_999 << std::endl;
+        diskann::cout << "Mean latency: " << mean_io_us << std::endl;
+        diskann::cout << "0.1latency: " << io_us_001 << std::endl;
+        diskann::cout << "99.9ios: " << ios_999 << std::endl;
+        diskann::cout << "Mean ios: " << mean_ios << std::endl;
+        diskann::cout << "0.1ios: " << ios_001 << std::endl;
         delete[] stats;
     }
 

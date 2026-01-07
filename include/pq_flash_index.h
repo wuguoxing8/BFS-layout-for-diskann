@@ -108,6 +108,8 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
     DISKANN_DLLEXPORT std::vector<std::uint8_t> get_pq_vector(std::uint64_t vid);
     DISKANN_DLLEXPORT uint64_t get_num_points();
 
+    uint64_t _max_degree = 0;
+
   protected:
     DISKANN_DLLEXPORT void use_medoids_data_as_centroids();
     DISKANN_DLLEXPORT void setup_thread_data(uint64_t nthreads, uint64_t visited_reserve = 4096);
@@ -151,7 +153,7 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
 
     uint64_t _max_node_len = 0;
     uint64_t _nnodes_per_sector = 0; // 0 for multi-sector nodes, >0 for multi-node sectors
-    uint64_t _max_degree = 0;
+    
 
     // Data used for searching with re-order vectors
     uint64_t _ndims_reorder_vecs = 0;

@@ -1048,7 +1048,7 @@ int PQFlashIndex<T, LabelT>::load_from_separate_paths(uint32_t num_threads, cons
     READ_U64(index_metadata, medoid_id_on_file);
     READ_U64(index_metadata, _max_node_len);
     READ_U64(index_metadata, _nnodes_per_sector);
-    _max_degree = ((_max_node_len - _disk_bytes_per_point) / sizeof(uint32_t)) - 1;
+    _max_degree = ((_max_node_len - _disk_bytes_per_point) / sizeof(uint32_t)) - 2;
 
     if (_max_degree > defaults::MAX_GRAPH_DEGREE)
     {
@@ -1426,6 +1426,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     sector_groups.reserve(2 * beam_width);
     std::unordered_map<uint64_t, std::vector<char>> local_sector_cache;
     local_sector_cache.reserve(1024); 
+    tsl::robin_map<uint32_t, uint32_t> local_new_to_old;
 
     while (retset.has_unexpanded_node() && num_ios < io_limit)
     {
@@ -1437,7 +1438,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         sector_groups.clear(); 
         sector_scratch_idx = 0;
 
-        // every time read 4KiB or a whole node
+        // every time read page length or a whole node
         const uint64_t read_len = (uint64_t)num_sectors_per_node * (uint64_t)defaults::SECTOR_LEN;
 
         std::vector<std::pair<uint64_t, char*>> miss_sectors;
@@ -1624,9 +1625,16 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
 
                     uint32_t *node_buf = offset_to_node_nhood(node_disk_buf);
                     uint64_t nnbrs = (uint64_t)(*node_buf);
+                    uint32_t *node_nbrs = (node_buf + 1);
 
                     T *node_fp_coords = offset_to_node_coords(node_disk_buf);
+
+                    uint32_t * old_id_buf = node_nbrs + _max_degree;
+                    uint32_t original_node_id = *old_id_buf;
+                    local_new_to_old[target_node] = original_node_id;
+
                     memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
+
                     float cur_expanded_dist;
                     if (!_use_disk_index_pq)
                     {
@@ -1639,8 +1647,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                         else
                             cur_expanded_dist = _disk_pq_table.l2_distance(query_float, (uint8_t *)data_buf);
                     }
-                    full_retset.push_back(Neighbor(target_node, cur_expanded_dist));
-                    uint32_t *node_nbrs = (node_buf + 1);
+
+                    full_retset.push_back(Neighbor(target_node, cur_expanded_dist));                  
                     // compute node_nbrs <-> query dist in PQ space
                     cpu_timer.reset();
                     compute_dists(node_nbrs, nnbrs, dist_scratch);
@@ -1745,8 +1753,19 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
 
         std::sort(full_retset.begin(), full_retset.end());
     }
-    // read newtoold map
+    // convert id
     
+    for (uint64_t i = 0; i < k_search; i++) {
+        uint32_t old_id, new_id = full_retset[i].id;
+        
+        // 优先查本次查询的映射
+        auto it = local_new_to_old.find(new_id);
+        if (it != local_new_to_old.end()) {
+            old_id = it->second;
+            Neighbor old(old_id, full_retset[i].distance);
+            full_retset[i] = old;
+        }
+    }
 
     // copy k_search values
     for (uint64_t i = 0; i < k_search; i++)
