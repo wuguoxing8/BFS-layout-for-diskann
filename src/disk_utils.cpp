@@ -932,9 +932,10 @@ void create_new_graph_layout(const std::string base_file,
                                     const std::string index_path_prefix, 
                                     const std::string output_file)
 {
-    const std::string mem_index_file;
+    const std::string mem_index_path = index_path_prefix + "_mem.index";
     const std::string map_file = index_path_prefix + ".map";
-    const std::string pq_old_path;
+    const std::string pq_old_path = index_path_prefix + "_pq_compressed.bin";
+    const std::string pq_tmp_path = index_path_prefix + ".tmp";
 
     uint32_t npts, ndims;
     size_t read_blk_size = 64 * 1024 * 1024;
@@ -949,7 +950,7 @@ void create_new_graph_layout(const std::string base_file,
     base_reader.read((char *)coordinates.data(), npts_64 * ndims_64 * sizeof(T));
 
     // read vamana metadata
-    std::ifstream vamana_reader(mem_index_file, std::ios::binary);
+    std::ifstream vamana_reader(mem_index_path, std::ios::binary);
     size_t index_file_size;
     vamana_reader.read((char *)&index_file_size, sizeof(uint64_t));
     
@@ -1144,10 +1145,25 @@ void create_new_graph_layout(const std::string base_file,
         throw ANNException("Failed to open map file for write.", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
     // bfs_order[new_id] = old_id  <=>  new_to_old[new_id] = old_id
+    
     for (uint32_t new_id = 0; new_id < npts; ++new_id) {
         map_out << new_id << " " << bfs_order[new_id] << "\n";
     }
     diskann::cout << "new_to_old map written to " << map_file << std::endl;
+    reorder_pq_table_by_old_to_new(pq_old_path, pq_tmp_path, old_to_new);
+
+    // 用 tmp 替换旧 PQ：Windows 下 rename 不能覆盖，需要先 remove
+    // 你要求“老PQ文件请删除”，这里会删除旧文件，再把 tmp 改名成原路径
+    {
+        if (std::remove(pq_old_path.c_str()) != 0) {
+            throw ANNException("Failed to delete old PQ file.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+        if (std::rename(pq_tmp_path.c_str(), pq_old_path.c_str()) != 0) {
+            throw ANNException("Failed to rename tmp PQ file.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+    }
+    diskann::cout << "PQ table reordered and old PQ deleted. New PQ at: " << pq_old_path << std::endl;
+
 
     // 更新元数据并重新写入
     diskann::save_bin<uint64_t>(output_file, output_file_meta.data(), 
@@ -1696,17 +1712,16 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
     return 0;
 }
-template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const std::string base_file,
-                                                           const std::string mem_index_file,
-                                                           const std::string output_file,
-                                                           const std::string reorder_data_file);
-template DISKANN_DLLEXPORT void create_disk_layout<uint8_t>(const std::string base_file,
-                                                            const std::string mem_index_file,
-                                                            const std::string output_file,
-                                                            const std::string reorder_data_file);
-template DISKANN_DLLEXPORT void create_disk_layout<float>(const std::string base_file, const std::string mem_index_file,
-                                                          const std::string output_file,
-                                                          const std::string reorder_data_file);
+template DISKANN_DLLEXPORT void create_new_graph_layout<int8_t>(const std::string base_file,
+                                                           const std::string index_path_prefix, 
+                                                           const std::string output_file);
+template DISKANN_DLLEXPORT void create_new_graph_layout<uint8_t>(const std::string base_file, 
+                                                            const std::string index_path_prefix, 
+                                                            const std::string output_file);
+template DISKANN_DLLEXPORT void create_new_graph_layout<float>(const std::string base_file, 
+                                                            const std::string index_path_prefix, 
+                                                            const std::string output_file);
+                                                          
 
 template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const std::string base_file,
                                                            const std::string mem_index_file,

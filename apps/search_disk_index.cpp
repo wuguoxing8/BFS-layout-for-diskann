@@ -274,6 +274,43 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
 
         double recall = 0;
+
+        // 读取 output_file + ".map" 并还原 new_to_old
+        const std::string map_path = index_path_prefix + ".map";
+        std::ifstream map_in(map_path);
+        if (!map_in) {
+            throw diskann::ANNException("Failed to open .map file.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+        else{
+            std::vector<uint32_t> new_to_old;
+            new_to_old.reserve(1000000);
+
+            uint32_t expected = 0;
+            uint64_t new_id_u64 = 0, old_id_u64 = 0;
+            while (map_in >> new_id_u64 >> old_id_u64) {
+                uint32_t new_id = (uint32_t)new_id_u64;
+                uint32_t old_id = (uint32_t)old_id_u64;
+
+                if (new_id != expected) {
+                    throw diskann::ANNException("Map file not contiguous/sorted by new_id.", -1, __FUNCSIG__, __FILE__, __LINE__);
+                }
+                new_to_old.push_back(old_id);
+                expected++;
+            }
+
+            if (!new_to_old.empty()) {
+                size_t n = std::min(query_result_ids[test_id].size(),
+                                    (size_t)query_num * (size_t)recall_at);
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t fetched_new_id = query_result_ids[test_id][i];
+                    if (fetched_new_id < new_to_old.size()) {
+                        query_result_ids[test_id][i] = new_to_old[fetched_new_id];
+                    }
+                }
+            }
+        }
+        
+
         if (calc_recall_flag)
         {
             recall = diskann::calculate_recall((uint32_t)query_num, gt_ids, gt_dists, (uint32_t)gt_dim,
