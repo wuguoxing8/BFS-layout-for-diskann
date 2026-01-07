@@ -950,15 +950,34 @@ void create_new_graph_layout(const std::string base_file,
     base_reader.read((char *)coordinates.data(), npts_64 * ndims_64 * sizeof(T));
 
     // read vamana metadata
+    size_t actual_file_size = get_file_size(mem_index_path);
+    diskann::cout << "Vamana index file size=" << actual_file_size << std::endl;
     std::ifstream vamana_reader(mem_index_path, std::ios::binary);
     size_t index_file_size;
     vamana_reader.read((char *)&index_file_size, sizeof(uint64_t));
-    
+    if (index_file_size != actual_file_size)
+    {
+        std::stringstream stream;
+        stream << "Vamana Index file size does not match expected size per "
+                  "meta-data."
+               << " file size from file: " << index_file_size << " actual file size: " << actual_file_size << std::endl;
+
+        throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
     uint32_t width_u32, medoid_u32;
-    uint64_t vamana_frozen_num = false;
+    uint64_t vamana_frozen_num = false, medoid = (uint64_t)medoid_u32;
     vamana_reader.read((char *)&width_u32, sizeof(uint32_t));
     vamana_reader.read((char *)&medoid_u32, sizeof(uint32_t));
     vamana_reader.read((char *)&vamana_frozen_num, sizeof(uint64_t));
+
+    medoid = (uint64_t)medoid_u32;
+    uint64_t max_node_len = (((uint64_t)width_u32 + 2) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
+    uint64_t nnodes_per_sector = defaults::SECTOR_LEN / max_node_len;
+
+    diskann::cout << "medoid: " << medoid << std::endl;
+    diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
+    diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << std::endl;
 
     // build a nbr table with old id 
     std::vector<std::vector<uint32_t>> nbrs_list(npts);
@@ -981,8 +1000,7 @@ void create_new_graph_layout(const std::string base_file,
     }
 
     // compute how many nodes can we put in a sector
-    uint64_t max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
-    uint64_t nnodes_per_sector = defaults::SECTOR_LEN / max_node_len;
+    
     if (nnodes_per_sector == 0) {
         throw ANNException("Node size is larger than sector size", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
@@ -1057,7 +1075,7 @@ void create_new_graph_layout(const std::string base_file,
     }
 
     // build oldtonew mapping table
-    std::vector<uint32_t> old_to_new;
+    std::vector<uint32_t> old_to_new(npts);
     for(uint32_t i = 0; i < npts; i++) {
         old_to_new[bfs_order[i]] = i;
     }
@@ -1088,16 +1106,16 @@ void create_new_graph_layout(const std::string base_file,
 
     diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
 
-    // 按BFS顺序写入节点数据
+    // write as BFS order
     uint64_t cur_sector = 0;
     for(uint64_t new_node_id = 0; new_node_id < npts_64; new_node_id++) {
         uint32_t original_node_id = bfs_order[new_node_id];
         
-        // 读取原始节点的邻接信息
+        // read nhood
         nnbrs = degree_list[original_node_id];
         std::vector<uint32_t> original_neighbors = nbrs_list[original_node_id];
         
-        // 转换邻居ID到新的顺序
+        // convert nbrs'id 
         std::vector<uint32_t> new_neighbors;
         for(uint32_t old_neighbor : original_neighbors) {
             if(old_neighbor < npts) {
@@ -1105,26 +1123,29 @@ void create_new_graph_layout(const std::string base_file,
             }
         }
         
-        // 写入坐标
+        // write vector
         memcpy(node_buf.get(), coordinates.data() + original_node_id * ndims, ndims * sizeof(T));
         
-        // 写入邻居数量（限制在width范围内）
+        // write degree
         *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = 
             (std::min)((uint32_t)new_neighbors.size(), width_u32);
         
-        // 写入邻居列表
+        // write nhood
         uint32_t actual_nnghs = (std::min)((uint32_t)new_neighbors.size(), width_u32);
         memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), 
                new_neighbors.data(), actual_nnghs * sizeof(uint32_t));
+        
+        // write old id
+        *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t) * (width_u32 + 1)) = original_node_id;
 
-        // 计算在扇区中的位置
+        // calculate offset inside page
         uint64_t sector_node_id = new_node_id % nnodes_per_sector;
         char *sector_node_buf = sector_buf.get() + (sector_node_id * max_node_len);
         memcpy(sector_node_buf, node_buf.get(), max_node_len);
 
-        // 当扇区填满时写入磁盘
+        // write storage when buf is full
         if(sector_node_id == nnodes_per_sector - 1 || new_node_id == npts_64 - 1) {
-            // 填充剩余空间为0
+            // padding with 0
             if(sector_node_id < nnodes_per_sector - 1) {
                 memset(sector_node_buf + max_node_len, 0, 
                        (nnodes_per_sector - sector_node_id - 1) * max_node_len);
@@ -1140,16 +1161,6 @@ void create_new_graph_layout(const std::string base_file,
 
     diskann_writer.close();
     
-    std::ofstream map_out(map_file, std::ios::out);
-    if (!map_out) {
-        throw ANNException("Failed to open map file for write.", -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
-    // bfs_order[new_id] = old_id  <=>  new_to_old[new_id] = old_id
-    
-    for (uint32_t new_id = 0; new_id < npts; ++new_id) {
-        map_out << new_id << " " << bfs_order[new_id] << "\n";
-    }
-    diskann::cout << "new_to_old map written to " << map_file << std::endl;
     reorder_pq_table_by_old_to_new(pq_old_path, pq_tmp_path, old_to_new);
 
     // 用 tmp 替换旧 PQ：Windows 下 rename 不能覆盖，需要先 remove
@@ -1254,9 +1265,9 @@ void create_disk_layout(const std::string base_file, const std::string mem_index
     max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
     nnodes_per_sector = defaults::SECTOR_LEN / max_node_len; // 0 if max_node_len > SECTOR_LEN
 
-    diskann::cout << "medoid: " << medoid << "B" << std::endl;
+    diskann::cout << "medoid_id: " << medoid << std::endl;
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
-    diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
+    diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << std::endl;
 
     // defaults::SECTOR_LEN buffer for each sector
     std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
