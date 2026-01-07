@@ -843,6 +843,321 @@ uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIndex<T, LabelT>> &p
     return best_bw;
 }
 
+uint64_t get_file_size_u64(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        throw ANNException("Failed to open file to get size.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    return (uint64_t)f.tellg();
+}
+
+// 以“顺序读旧表 + 随机写新表”的方式重排：读是顺序的，速度通常更稳
+void reorder_pq_table_by_old_to_new(const std::string& pq_old_path,
+                                           const std::string& pq_new_path,
+                                           const std::vector<uint32_t>& old_to_new)
+{
+    std::ifstream in(pq_old_path, std::ios::binary);
+    if (!in) {
+        throw ANNException("Failed to open pq_old_path.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    uint32_t rows = 0, cols = 0;
+    in.read((char*)&rows, sizeof(uint32_t));
+    in.read((char*)&cols, sizeof(uint32_t));
+    if (!in) {
+        throw ANNException("Failed to read PQ header.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    if (rows != old_to_new.size()) {
+        throw ANNException("PQ rows != mapping size.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    const uint64_t file_size = get_file_size_u64(pq_old_path);
+    const uint64_t header_bytes = 2ull * sizeof(uint32_t);
+    if (file_size < header_bytes) {
+        throw ANNException("PQ file too small.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    const uint64_t payload = file_size - header_bytes;
+    const uint64_t denom = (uint64_t)rows * (uint64_t)cols;
+    if (denom == 0 || payload % denom != 0) {
+        throw ANNException("PQ payload size mismatch (cannot infer elem size).", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    const uint64_t elem_size = payload / denom; // 1 or 4
+    if (!(elem_size == 1 || elem_size == 4)) {
+        throw ANNException("Unexpected PQ elem_size (expect 1 or 4).", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    const uint64_t row_bytes = (uint64_t)cols * elem_size;
+
+    std::ofstream out(pq_new_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw ANNException("Failed to open pq_new_path.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    // 写 header
+    out.write((char*)&rows, sizeof(uint32_t));
+    out.write((char*)&cols, sizeof(uint32_t));
+
+    // 预分配输出文件大小（避免频繁扩展导致写入抖动）
+    const uint64_t out_size = header_bytes + (uint64_t)rows * row_bytes;
+    out.seekp((std::streamoff)(out_size - 1), std::ios::beg);
+    char z = 0;
+    out.write(&z, 1);
+    out.flush();
+
+    // 回到数据区起点，开始顺序读 old_id 行
+    in.seekg((std::streamoff)header_bytes, std::ios::beg);
+    std::vector<char> rowbuf((size_t)row_bytes);
+
+    for (uint32_t old_id = 0; old_id < rows; ++old_id) {
+        in.read(rowbuf.data(), (std::streamsize)row_bytes);
+        if (!in) {
+            throw ANNException("Failed to read PQ row.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+
+        const uint32_t new_id = old_to_new[old_id];
+        const uint64_t dst_off = header_bytes + (uint64_t)new_id * row_bytes;
+
+        out.seekp((std::streamoff)dst_off, std::ios::beg);
+        out.write(rowbuf.data(), (std::streamsize)row_bytes);
+        if (!out) {
+            throw ANNException("Failed to write PQ row.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+    }
+}
+
+template <typename T>
+void create_new_graph_layout(const std::string base_file, 
+                                    const std::string index_path_prefix, 
+                                    const std::string output_file)
+{
+    const std::string mem_index_file;
+    const std::string map_file = index_path_prefix + ".map";
+    const std::string pq_old_path;
+
+    uint32_t npts, ndims;
+    size_t read_blk_size = 64 * 1024 * 1024;
+    size_t write_blk_size = read_blk_size;
+    cached_ifstream base_reader(base_file, read_blk_size);
+    base_reader.read((char *)&npts, sizeof(uint32_t));
+    base_reader.read((char *)&ndims, sizeof(uint32_t));
+
+    size_t npts_64 = npts;
+    size_t ndims_64 = ndims;
+    std::vector<T> coordinates(npts_64 * ndims_64);
+    base_reader.read((char *)coordinates.data(), npts_64 * ndims_64 * sizeof(T));
+
+    // read vamana metadata
+    std::ifstream vamana_reader(mem_index_file, std::ios::binary);
+    size_t index_file_size;
+    vamana_reader.read((char *)&index_file_size, sizeof(uint64_t));
+    
+    uint32_t width_u32, medoid_u32;
+    uint64_t vamana_frozen_num = false;
+    vamana_reader.read((char *)&width_u32, sizeof(uint32_t));
+    vamana_reader.read((char *)&medoid_u32, sizeof(uint32_t));
+    vamana_reader.read((char *)&vamana_frozen_num, sizeof(uint64_t));
+
+    // build a nbr table with old id 
+    std::vector<std::vector<uint32_t>> nbrs_list(npts);
+    std::vector<uint32_t> degree_list(npts); 
+    
+    for(uint32_t i = 0; i < npts; i++) {
+        uint32_t nnbrs;
+        vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));
+        degree_list[i] = nnbrs;
+        
+        std::vector<uint32_t> neighbors(std::min(nnbrs, width_u32));
+        vamana_reader.read((char *)neighbors.data(), neighbors.size() * sizeof(uint32_t));
+        
+        // skip nbrs over degree
+        if(nnbrs > width_u32) {
+            vamana_reader.seekg((nnbrs - width_u32) * sizeof(uint32_t), std::ios::cur);
+        }
+        
+        nbrs_list[i] = neighbors;
+    }
+
+    // compute how many nodes can we put in a sector
+    uint64_t max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
+    uint64_t nnodes_per_sector = defaults::SECTOR_LEN / max_node_len;
+    if (nnodes_per_sector == 0) {
+        throw ANNException("Node size is larger than sector size", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    // BFS-clustering algorithm
+    std::vector<bool> visited(npts, false);
+    std::vector<bool> added_to_layout(npts, false);
+    std::vector<uint32_t> bfs_order;
+    bfs_order.reserve(npts);
+    std::queue<uint32_t> bfs_queue;
+    uint32_t min_unvisited_node_index = 0;
+
+    // BFS starts from entry point
+    bfs_queue.push(medoid_u32);
+    visited[medoid_u32] = true;
+
+    while(bfs_order.size() < npts) {
+        
+        if(bfs_queue.empty()) {
+            while(min_unvisited_node_index < npts && visited[min_unvisited_node_index]) {
+                min_unvisited_node_index++;
+            }
+
+            if (min_unvisited_node_index < npts) 
+            {
+                bfs_queue.push(min_unvisited_node_index);
+                visited[min_unvisited_node_index] = true;
+            } 
+            else 
+            {
+                break; 
+            }
+        }
+
+        uint32_t current = bfs_queue.front();
+        bfs_queue.pop();
+
+        // add current to layout
+        if (!added_to_layout[current]) {
+            bfs_order.push_back(current);
+            added_to_layout[current] = true;
+        }
+
+        // calculate space left
+        uint32_t current_sector_usage = bfs_order.size() % nnodes_per_sector;
+        uint32_t space_left = (current_sector_usage == 0) ? 0 : (nnodes_per_sector - current_sector_usage);
+
+        // get current nbrs
+        for(uint32_t neighbor : nbrs_list[current]) 
+        {
+            if(neighbor < npts && !visited[neighbor])
+            {
+                visited[neighbor] = true;
+                if (space_left > 0) 
+                {
+                    bfs_order.push_back(neighbor);
+                    added_to_layout[neighbor] = true;
+                    space_left--;
+                    bfs_queue.push(neighbor);
+                } 
+                else 
+                {
+                    bfs_queue.push(neighbor);
+                }
+            }
+        }
+    }
+
+    // make sure all nodes added to layout
+    if(bfs_order.size() != npts) {
+        throw ANNException("BFS did not visit all nodes", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    // build oldtonew mapping table
+    std::vector<uint32_t> old_to_new;
+    for(uint32_t i = 0; i < npts; i++) {
+        old_to_new[bfs_order[i]] = i;
+    }
+
+    // calculate nsectors
+    uint64_t n_sectors = nnodes_per_sector > 0 ? 
+        ROUND_UP(npts_64, nnodes_per_sector) / nnodes_per_sector :
+        npts_64 * DIV_ROUND_UP(max_node_len, defaults::SECTOR_LEN);
+
+    // create output stream
+    cached_ofstream diskann_writer(output_file, write_blk_size);
+    std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
+    std::unique_ptr<char[]> node_buf = std::make_unique<char[]>(max_node_len);
+    uint32_t &nnbrs = *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T));
+    uint32_t *nhood_buf = (uint32_t *)(node_buf.get() + (ndims_64 * sizeof(T)) + sizeof(uint32_t));
+
+    // write metadata
+    std::vector<uint64_t> output_file_meta;
+    output_file_meta.push_back(npts_64);
+    output_file_meta.push_back(ndims_64);
+    output_file_meta.push_back(0); 
+    output_file_meta.push_back(max_node_len);
+    output_file_meta.push_back(nnodes_per_sector);
+    output_file_meta.push_back(vamana_frozen_num);
+    output_file_meta.push_back(0); 
+    output_file_meta.push_back((uint64_t)false);
+    output_file_meta.push_back((n_sectors + 1) * defaults::SECTOR_LEN); // 文件大小
+
+    diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+
+    // 按BFS顺序写入节点数据
+    uint64_t cur_sector = 0;
+    for(uint64_t new_node_id = 0; new_node_id < npts_64; new_node_id++) {
+        uint32_t original_node_id = bfs_order[new_node_id];
+        
+        // 读取原始节点的邻接信息
+        nnbrs = degree_list[original_node_id];
+        std::vector<uint32_t> original_neighbors = nbrs_list[original_node_id];
+        
+        // 转换邻居ID到新的顺序
+        std::vector<uint32_t> new_neighbors;
+        for(uint32_t old_neighbor : original_neighbors) {
+            if(old_neighbor < npts) {
+                new_neighbors.push_back(old_to_new[old_neighbor]);
+            }
+        }
+        
+        // 写入坐标
+        memcpy(node_buf.get(), coordinates.data() + original_node_id * ndims, ndims * sizeof(T));
+        
+        // 写入邻居数量（限制在width范围内）
+        *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = 
+            (std::min)((uint32_t)new_neighbors.size(), width_u32);
+        
+        // 写入邻居列表
+        uint32_t actual_nnghs = (std::min)((uint32_t)new_neighbors.size(), width_u32);
+        memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), 
+               new_neighbors.data(), actual_nnghs * sizeof(uint32_t));
+
+        // 计算在扇区中的位置
+        uint64_t sector_node_id = new_node_id % nnodes_per_sector;
+        char *sector_node_buf = sector_buf.get() + (sector_node_id * max_node_len);
+        memcpy(sector_node_buf, node_buf.get(), max_node_len);
+
+        // 当扇区填满时写入磁盘
+        if(sector_node_id == nnodes_per_sector - 1 || new_node_id == npts_64 - 1) {
+            // 填充剩余空间为0
+            if(sector_node_id < nnodes_per_sector - 1) {
+                memset(sector_node_buf + max_node_len, 0, 
+                       (nnodes_per_sector - sector_node_id - 1) * max_node_len);
+            }
+            diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+            cur_sector++;
+            
+            if(cur_sector % 100000 == 0) {
+                diskann::cout << "Sector #" << cur_sector << " written" << std::endl;
+            }
+        }
+    }
+
+    diskann_writer.close();
+    
+    std::ofstream map_out(map_file, std::ios::out);
+    if (!map_out) {
+        throw ANNException("Failed to open map file for write.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    // bfs_order[new_id] = old_id  <=>  new_to_old[new_id] = old_id
+    for (uint32_t new_id = 0; new_id < npts; ++new_id) {
+        map_out << new_id << " " << bfs_order[new_id] << "\n";
+    }
+    diskann::cout << "new_to_old map written to " << map_file << std::endl;
+
+    // 更新元数据并重新写入
+    diskann::save_bin<uint64_t>(output_file, output_file_meta.data(), 
+                               output_file_meta.size(), 1, 0);
+    
+    diskann::cout << "BFS clustered disk index file written to " << output_file << std::endl;
+    diskann::cout << "BFS order created with " << bfs_order.size() << " nodes" << std::endl;
+}
+
+
 template <typename T>
 void create_disk_layout(const std::string base_file, const std::string mem_index_file, const std::string output_file,
                         const std::string reorder_data_file)
@@ -1101,7 +1416,7 @@ template <typename T, typename LabelT>
 int build_disk_index(const char *dataFilePath, const char *indexFilePath, const char *indexBuildParameters,
                      diskann::Metric compareMetric, bool use_opq, const std::string &codebook_prefix, bool use_filters,
                      const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold,
-                     const uint32_t Lf)
+                     const uint32_t Lf, bool use_graph_aware_layout)
 {
     std::stringstream parser;
     parser << std::string(indexBuildParameters);
@@ -1329,18 +1644,24 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
 
     timer.reset();
-    if (!use_disk_pq)
-    {
-        diskann::create_disk_layout<T>(data_file_to_use.c_str(), mem_index_path, disk_index_path);
+    if(use_graph_aware_layout){
+        diskann::create_new_graph_layout<T>(data_file_to_use.c_str(), index_prefix_path, disk_index_path);
     }
-    else
-    {
-        if (!reorder_data)
-            diskann::create_disk_layout<uint8_t>(disk_pq_compressed_vectors_path, mem_index_path, disk_index_path);
-        else
-            diskann::create_disk_layout<uint8_t>(disk_pq_compressed_vectors_path, mem_index_path, disk_index_path,
-                                                 data_file_to_use.c_str());
+    else{
+        if (!use_disk_pq)
+            {
+                diskann::create_disk_layout<T>(data_file_to_use.c_str(), mem_index_path, disk_index_path);
+            }
+            else
+            {
+                if (!reorder_data)
+                    diskann::create_disk_layout<uint8_t>(disk_pq_compressed_vectors_path, mem_index_path, disk_index_path);
+                else
+                    diskann::create_disk_layout<uint8_t>(disk_pq_compressed_vectors_path, mem_index_path, disk_index_path,
+                                                        data_file_to_use.c_str());
+            }
     }
+    
     diskann::cout << timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
 
     double ten_percent_points = std::ceil(points_num * 0.1);
@@ -1375,6 +1696,17 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
     return 0;
 }
+template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const std::string base_file,
+                                                           const std::string mem_index_file,
+                                                           const std::string output_file,
+                                                           const std::string reorder_data_file);
+template DISKANN_DLLEXPORT void create_disk_layout<uint8_t>(const std::string base_file,
+                                                            const std::string mem_index_file,
+                                                            const std::string output_file,
+                                                            const std::string reorder_data_file);
+template DISKANN_DLLEXPORT void create_disk_layout<float>(const std::string base_file, const std::string mem_index_file,
+                                                          const std::string output_file,
+                                                          const std::string reorder_data_file);
 
 template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const std::string base_file,
                                                            const std::string mem_index_file,
@@ -1433,21 +1765,21 @@ template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint32_t>(const char *da
                                                                   const std::string &codebook_prefix, bool use_filters,
                                                                   const std::string &label_file,
                                                                   const std::string &universal_label,
-                                                                  const uint32_t filter_threshold, const uint32_t Lf);
+                                                                  const uint32_t filter_threshold, const uint32_t Lf, bool use_graph_aware_layout);
 template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint32_t>(const char *dataFilePath, const char *indexFilePath,
                                                                    const char *indexBuildParameters,
                                                                    diskann::Metric compareMetric, bool use_opq,
                                                                    const std::string &codebook_prefix, bool use_filters,
                                                                    const std::string &label_file,
                                                                    const std::string &universal_label,
-                                                                   const uint32_t filter_threshold, const uint32_t Lf);
+                                                                   const uint32_t filter_threshold, const uint32_t Lf, bool use_graph_aware_layout);
 template DISKANN_DLLEXPORT int build_disk_index<float, uint32_t>(const char *dataFilePath, const char *indexFilePath,
                                                                  const char *indexBuildParameters,
                                                                  diskann::Metric compareMetric, bool use_opq,
                                                                  const std::string &codebook_prefix, bool use_filters,
                                                                  const std::string &label_file,
                                                                  const std::string &universal_label,
-                                                                 const uint32_t filter_threshold, const uint32_t Lf);
+                                                                 const uint32_t filter_threshold, const uint32_t Lf, bool use_graph_aware_layout);
 // LabelT = uint16
 template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint16_t>(const char *dataFilePath, const char *indexFilePath,
                                                                   const char *indexBuildParameters,
@@ -1455,21 +1787,21 @@ template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint16_t>(const char *da
                                                                   const std::string &codebook_prefix, bool use_filters,
                                                                   const std::string &label_file,
                                                                   const std::string &universal_label,
-                                                                  const uint32_t filter_threshold, const uint32_t Lf);
+                                                                  const uint32_t filter_threshold, const uint32_t Lf, bool use_graph_aware_layout);
 template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint16_t>(const char *dataFilePath, const char *indexFilePath,
                                                                    const char *indexBuildParameters,
                                                                    diskann::Metric compareMetric, bool use_opq,
                                                                    const std::string &codebook_prefix, bool use_filters,
                                                                    const std::string &label_file,
                                                                    const std::string &universal_label,
-                                                                   const uint32_t filter_threshold, const uint32_t Lf);
+                                                                   const uint32_t filter_threshold, const uint32_t Lf, bool use_graph_aware_layout);
 template DISKANN_DLLEXPORT int build_disk_index<float, uint16_t>(const char *dataFilePath, const char *indexFilePath,
                                                                  const char *indexBuildParameters,
                                                                  diskann::Metric compareMetric, bool use_opq,
                                                                  const std::string &codebook_prefix, bool use_filters,
                                                                  const std::string &label_file,
                                                                  const std::string &universal_label,
-                                                                 const uint32_t filter_threshold, const uint32_t Lf);
+                                                                 const uint32_t filter_threshold, const uint32_t Lf, bool use_graph_aware_layout);
 
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint32_t>(
     std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,

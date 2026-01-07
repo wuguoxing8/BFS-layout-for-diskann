@@ -1271,6 +1271,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                                                  const uint32_t io_limit, const bool use_reorder_data,
                                                  QueryStats *stats)
 {
+    Timer query_timer;
 
     uint64_t num_sector_per_nodes = DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
     if (beam_width > num_sector_per_nodes * defaults::MAX_N_SECTOR_READS)
@@ -1334,6 +1335,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     const uint64_t num_sectors_per_node =
         _nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
 
+    Timer pq_timer;
+
     // query <-> PQ chunk centers distances
     _pq_table.preprocess_query(query_rotated); // center the query and rotate if
                                                // we have a rotation matrix
@@ -1350,7 +1353,13 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         diskann::aggregate_coords(ids, n_ids, this->data, this->_n_chunks, pq_coord_scratch);
         diskann::pq_dist_lookup(pq_coord_scratch, n_ids, this->_n_chunks, pq_dists, dists_out);
     };
-    Timer query_timer, io_timer, cpu_timer;
+
+    if (stats != nullptr)
+            {
+                stats->pq_dist_us += (float)pq_timer.elapsed();
+            }
+
+    Timer io_timer, cpu_timer, travesal_timer;
 
     tsl::robin_set<uint64_t> &visited = query_scratch->visited;
     NeighborPriorityQueue &retset = query_scratch->retset;
@@ -1407,12 +1416,16 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     // cleared every iteration
     std::vector<uint32_t> frontier;
     frontier.reserve(2 * beam_width);
-    std::vector<std::pair<uint32_t, char *>> frontier_nhoods;
+    std::vector<std::pair<uint64_t, char *>> frontier_nhoods;
     frontier_nhoods.reserve(2 * beam_width);
     std::vector<AlignedRead> frontier_read_reqs;
     frontier_read_reqs.reserve(2 * beam_width);
     std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached_nhoods;
     cached_nhoods.reserve(2 * beam_width);
+    std::vector<std::pair<uint64_t, uint32_t>> sector_groups;
+    sector_groups.reserve(2 * beam_width);
+    std::unordered_map<uint64_t, std::vector<char>> local_sector_cache;
+    local_sector_cache.reserve(1024); 
 
     while (retset.has_unexpanded_node() && num_ios < io_limit)
     {
@@ -1421,13 +1434,22 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         frontier_nhoods.clear();
         frontier_read_reqs.clear();
         cached_nhoods.clear();
+        sector_groups.clear(); 
         sector_scratch_idx = 0;
+
+        // every time read 4KiB or a whole node
+        const uint64_t read_len = (uint64_t)num_sectors_per_node * (uint64_t)defaults::SECTOR_LEN;
+
+        std::vector<std::pair<uint64_t, char*>> miss_sectors;
+        miss_sectors.reserve(2 * beam_width);
+
         // find new beam
         uint32_t num_seen = 0;
         while (retset.has_unexpanded_node() && frontier.size() < beam_width && num_seen < beam_width)
         {
             auto nbr = retset.closest_unexpanded();
             num_seen++;
+
             auto iter = _nhood_cache.find(nbr.id);
             if (iter != _nhood_cache.end())
             {
@@ -1446,33 +1468,62 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 reinterpret_cast<std::atomic<uint32_t> &>(this->_node_visit_counter[nbr.id].second).fetch_add(1);
             }
         }
-
-        // read nhoods of frontier ids
+        // read frontiers
         if (!frontier.empty())
         {
-            if (stats != nullptr)
-                stats->n_hops++;
-            for (uint64_t i = 0; i < frontier.size(); i++)
+            if (stats != nullptr) stats->n_hops++;
+            
+            // group by sector
+            for (auto node_id : frontier) 
             {
-                auto id = frontier[i];
-                std::pair<uint32_t, char *> fnhood;
-                fnhood.first = id;
-                fnhood.second = sector_scratch + num_sectors_per_node * sector_scratch_idx * defaults::SECTOR_LEN;
-                sector_scratch_idx++;
-                frontier_nhoods.push_back(fnhood);
-                frontier_read_reqs.emplace_back(get_node_sector((size_t)id) * defaults::SECTOR_LEN,
-                                                num_sectors_per_node * defaults::SECTOR_LEN, fnhood.second);
-                if (stats != nullptr)
-                {
-                    stats->n_4k++;
+                sector_groups.push_back({get_node_sector((size_t)node_id), node_id});
+            }
+            std::sort(sector_groups.begin(), sector_groups.end());
+
+            // read sectors
+            for (size_t i = 0; i < sector_groups.size();) 
+            {
+                uint64_t current_sector_id = sector_groups[i].first;
+                
+                // skip nodes from the same sector
+                while(i < sector_groups.size() && sector_groups[i].first == current_sector_id) {
+                    ++i;
+                }
+
+                // if hit local cache, no io request
+                auto hit = local_sector_cache.find(current_sector_id);
+                if (hit != local_sector_cache.end()) {
+                    frontier_nhoods.push_back({current_sector_id, hit->second.data()});
+                    continue;
+                }
+
+                // 分配 scratch 内存位置
+                char* dest_buffer = sector_scratch + sector_scratch_idx * num_sectors_per_node * defaults::SECTOR_LEN;
+                
+                frontier_nhoods.push_back({current_sector_id, dest_buffer});
+                frontier_read_reqs.emplace_back(
+                    current_sector_id * defaults::SECTOR_LEN,
+                    read_len, 
+                    dest_buffer
+                );
+                
+                miss_sectors.push_back({current_sector_id, dest_buffer});
+
+                if (stats != nullptr) {
+                    stats->n_4k += num_sectors_per_node;
                     stats->n_ios++;
                 }
                 num_ios++;
+                sector_scratch_idx++;
             }
+        }
+
+        // read only missing
+        if (!frontier_read_reqs.empty()){
             io_timer.reset();
 #ifdef USE_BING_INFRA
             reader->read(frontier_read_reqs, ctx,
-                         true); // asynhronous reader for Bing.
+                            true); // asynhronous reader for Bing.
 #else
             reader->read(frontier_read_reqs, ctx); // synchronous IO linux
 #endif
@@ -1480,8 +1531,16 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             {
                 stats->io_us += (float)io_timer.elapsed();
             }
-        }
 
+            // fill the cache with read data
+            for (const auto& ms : miss_sectors) 
+            {
+                auto& buf = local_sector_cache[ms.first];
+                buf.resize((size_t)read_len);
+                std::memcpy(buf.data(), ms.second, (size_t)read_len);
+            }
+        }
+        
         // process cached nhoods
         for (auto &cached_nhood : cached_nhoods)
         {
@@ -1548,70 +1607,94 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         for (auto &frontier_nhood : frontier_nhoods)
         {
 #endif
-            char *node_disk_buf = offset_to_node(frontier_nhood.second, frontier_nhood.first);
-            uint32_t *node_buf = offset_to_node_nhood(node_disk_buf);
-            uint64_t nnbrs = (uint64_t)(*node_buf);
-            T *node_fp_coords = offset_to_node_coords(node_disk_buf);
-            memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
-            float cur_expanded_dist;
-            if (!_use_disk_index_pq)
-            {
-                cur_expanded_dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+            char *sector_buf = frontier_nhood.second;
+            uint64_t sector_id = frontier_nhood.first;
+            
+            //only process target nodes
+            std::vector<uint32_t> target_nodes;
+            for(auto& pair : sector_groups) {
+                if(pair.first == sector_id) target_nodes.push_back(pair.second);
             }
-            else
+            
+            if (!target_nodes.empty()) 
             {
-                if (metric == diskann::Metric::INNER_PRODUCT)
-                    cur_expanded_dist = _disk_pq_table.inner_product(query_float, (uint8_t *)data_buf);
-                else
-                    cur_expanded_dist = _disk_pq_table.l2_distance(query_float, (uint8_t *)data_buf);
-            }
-            full_retset.push_back(Neighbor(frontier_nhood.first, cur_expanded_dist));
-            uint32_t *node_nbrs = (node_buf + 1);
-            // compute node_nbrs <-> query dist in PQ space
-            cpu_timer.reset();
-            compute_dists(node_nbrs, nnbrs, dist_scratch);
-            if (stats != nullptr)
-            {
-                stats->n_cmps += (uint32_t)nnbrs;
-                stats->cpu_us += (float)cpu_timer.elapsed();
-            }
-
-            cpu_timer.reset();
-            // process prefetch-ed nhood
-            for (uint64_t m = 0; m < nnbrs; ++m)
-            {
-                uint32_t id = node_nbrs[m];
-                if (visited.insert(id).second)
+                for (uint32_t target_node : target_nodes)
                 {
-                    if (!use_filter && _dummy_pts.find(id) != _dummy_pts.end())
-                        continue;
+                    char *node_disk_buf = offset_to_node(frontier_nhood.second, target_node);
 
-                    if (use_filter && !(point_has_label(id, filter_label)) &&
-                        (!_use_universal_label || !point_has_label(id, _universal_filter_label)))
-                        continue;
-                    cmps++;
-                    float dist = dist_scratch[m];
+                    uint32_t *node_buf = offset_to_node_nhood(node_disk_buf);
+                    uint64_t nnbrs = (uint64_t)(*node_buf);
+
+                    T *node_fp_coords = offset_to_node_coords(node_disk_buf);
+                    memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
+                    float cur_expanded_dist;
+                    if (!_use_disk_index_pq)
+                    {
+                        cur_expanded_dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+                    }
+                    else
+                    {
+                        if (metric == diskann::Metric::INNER_PRODUCT)
+                            cur_expanded_dist = _disk_pq_table.inner_product(query_float, (uint8_t *)data_buf);
+                        else
+                            cur_expanded_dist = _disk_pq_table.l2_distance(query_float, (uint8_t *)data_buf);
+                    }
+                    full_retset.push_back(Neighbor(target_node, cur_expanded_dist));
+                    uint32_t *node_nbrs = (node_buf + 1);
+                    // compute node_nbrs <-> query dist in PQ space
+                    cpu_timer.reset();
+                    compute_dists(node_nbrs, nnbrs, dist_scratch);
                     if (stats != nullptr)
                     {
-                        stats->n_cmps++;
+                        stats->n_cmps += (uint32_t)nnbrs;
+                        stats->cpu_us += (float)cpu_timer.elapsed();
                     }
 
-                    Neighbor nn(id, dist);
-                    retset.insert(nn);
+                    cpu_timer.reset();
+                    // process prefetch-ed nhood
+                    for (uint64_t m = 0; m < nnbrs; ++m)
+                    {
+                        uint32_t id = node_nbrs[m];
+                        if (visited.insert(id).second)
+                        {
+                            if (!use_filter && _dummy_pts.find(id) != _dummy_pts.end())
+                                continue;
+
+                            if (use_filter && !(point_has_label(id, filter_label)) &&
+                                (!_use_universal_label || !point_has_label(id, _universal_filter_label)))
+                                continue;
+                            cmps++;
+                            float dist = dist_scratch[m];
+                            if (stats != nullptr)
+                            {
+                                stats->n_cmps++;
+                            }
+
+                            Neighbor nn(id, dist);
+                            retset.insert(nn);
+                        }
+                    }
                 }
             }
-
             if (stats != nullptr)
             {
                 stats->cpu_us += (float)cpu_timer.elapsed();
             }
         }
-
         hops++;
     }
+    if (stats != nullptr)
+        {
+            stats->graph_traversal_us += (float)travesal_timer.elapsed();
+        }
 
+    Timer sort_timer;
     // re-sort by distance
     std::sort(full_retset.begin(), full_retset.end());
+    if (stats != nullptr)
+            {
+                stats->sort_us += (float)sort_timer.elapsed();
+            }
 
     if (use_reorder_data)
     {
@@ -1662,6 +1745,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
 
         std::sort(full_retset.begin(), full_retset.end());
     }
+    // read newtoold map
+    
 
     // copy k_search values
     for (uint64_t i = 0; i < k_search; i++)
