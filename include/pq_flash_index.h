@@ -153,7 +153,6 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
 
     uint64_t _max_node_len = 0;
     uint64_t _nnodes_per_sector = 0; // 0 for multi-sector nodes, >0 for multi-node sectors
-    
 
     // Data used for searching with re-order vectors
     uint64_t _ndims_reorder_vecs = 0;

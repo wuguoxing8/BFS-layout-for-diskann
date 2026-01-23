@@ -97,8 +97,7 @@ DISKANN_DLLEXPORT int build_disk_index(
     const std::string &codebook_prefix = "", // default is empty for no codebook pass in
     bool use_filters = false,
     const std::string &label_file = std::string(""), // default is empty string for no label_file
-    const std::string &universal_label = "", const uint32_t filter_threshold = 0,
-    const uint32_t Lf = 0,
+    const std::string &universal_label = "", const uint32_t filter_threshold = 0, const uint32_t Lf = 0,
     bool use_graph_aware_layout = false); // default is empty string for no universal label
 
 template <typename T>
