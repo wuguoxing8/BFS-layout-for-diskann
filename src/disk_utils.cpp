@@ -851,6 +851,39 @@ uint64_t get_file_size_u64(const std::string& path) {
     return (uint64_t)f.tellg();
 }
 
+bool mem_index_matches(const std::string &path)
+{
+    if (!file_exists(path))
+        return false;
+    const uint64_t actual = get_file_size_u64(path);
+    std::ifstream in(path, std::ios::binary);
+    uint64_t expected = 0;
+    in.read((char *)&expected, sizeof(uint64_t));
+    if (!in.good() || expected != actual)
+        return false;
+
+    const std::string data_path = path + ".data";
+    if (!file_exists(data_path))
+        return false;
+    const uint64_t data_actual = get_file_size_u64(data_path);
+    std::ifstream data_in(data_path, std::ios::binary);
+    uint32_t npts = 0, dim = 0;
+    data_in.read((char *)&npts, sizeof(uint32_t));
+    data_in.read((char *)&dim, sizeof(uint32_t));
+    if (!data_in.good())
+        return false;
+
+    const uint64_t payload = data_actual - 2ull * sizeof(uint32_t);
+    const uint64_t denom = (uint64_t)npts * (uint64_t)dim;
+    if (denom == 0 || payload % denom != 0)
+        return false;
+    const uint64_t elem_size = payload / denom;
+    if (!(elem_size == 1 || elem_size == 2 || elem_size == 4 || elem_size == 8))
+        return false;
+
+    return true;
+}
+
 // 以“顺序读旧表 + 随机写新表”的方式重排：读是顺序的，速度通常更稳
 void reorder_pq_table_by_old_to_new(const std::string& pq_old_path,
                                            const std::string& pq_new_path,
@@ -910,9 +943,11 @@ void reorder_pq_table_by_old_to_new(const std::string& pq_old_path,
     in.seekg((std::streamoff)header_bytes, std::ios::beg);
     std::vector<char> rowbuf((size_t)row_bytes);
 
-    for (uint32_t old_id = 0; old_id < rows; ++old_id) {
+    for (uint32_t old_id = 0; old_id < rows; ++old_id)
+    {
         in.read(rowbuf.data(), (std::streamsize)row_bytes);
-        if (!in) {
+        if (!in)
+        {
             throw ANNException("Failed to read PQ row.", -1, __FUNCSIG__, __FILE__, __LINE__);
         }
 
@@ -921,7 +956,8 @@ void reorder_pq_table_by_old_to_new(const std::string& pq_old_path,
 
         out.seekp((std::streamoff)dst_off, std::ios::beg);
         out.write(rowbuf.data(), (std::streamsize)row_bytes);
-        if (!out) {
+        if (!out)
+        {
             throw ANNException("Failed to write PQ row.", -1, __FUNCSIG__, __FILE__, __LINE__);
         }
     }
@@ -946,8 +982,82 @@ void create_new_graph_layout(const std::string base_file,
 
     size_t npts_64 = npts;
     size_t ndims_64 = ndims;
-    std::vector<T> coordinates(npts_64 * ndims_64);
-    base_reader.read((char *)coordinates.data(), npts_64 * ndims_64 * sizeof(T));
+    const size_t base_bytes = get_file_size_u64(base_file);
+    const size_t expected_bytes =
+        (size_t)2 * sizeof(uint32_t) + (size_t)npts_64 * (size_t)ndims_64 * sizeof(T);
+    if (base_bytes < expected_bytes)
+    {
+        throw ANNException("Base file too small for declared dimensions.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    const size_t vec_bytes = ndims_64 * sizeof(T);
+    const size_t prewarm_block_bytes = 256ull * 1024ull * 1024ull;
+    const size_t cache_block_bytes = 256ull * 1024ull * 1024ull;
+    const size_t cache_block_points = std::max<size_t>(1, cache_block_bytes / vec_bytes);
+
+    // Prewarm base_file to reduce page faults on random access.
+    {
+        std::ifstream warm_reader(base_file, std::ios::binary);
+        warm_reader.seekg(2 * sizeof(uint32_t), std::ios::beg);
+        std::vector<char> warm_buf(prewarm_block_bytes);
+        while (warm_reader)
+        {
+            warm_reader.read(warm_buf.data(), (std::streamsize)warm_buf.size());
+        }
+    }
+
+    // Try to fully cache base_file in memory. Fall back to block cache if allocation fails.
+    std::vector<T> full_base_cache;
+    T *full_base_ptr = nullptr;
+    try
+    {
+        full_base_cache.resize((size_t)npts_64 * (size_t)ndims_64);
+        std::ifstream full_reader(base_file, std::ios::binary);
+        if (!full_reader)
+            throw ANNException("Failed to open base file for full cache.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        full_reader.seekg(2 * sizeof(uint32_t), std::ios::beg);
+        size_t remaining_bytes = (size_t)npts_64 * (size_t)ndims_64 * sizeof(T);
+        char *dst = reinterpret_cast<char *>(full_base_cache.data());
+        const size_t chunk_bytes = 256ull * 1024ull * 1024ull;
+        while (remaining_bytes > 0)
+        {
+            size_t to_read = std::min(remaining_bytes, chunk_bytes);
+            full_reader.read(dst, (std::streamsize)to_read);
+            if (!full_reader)
+                throw ANNException("Failed to read base file for full cache.", -1, __FUNCSIG__, __FILE__,
+                                   __LINE__);
+            dst += to_read;
+            remaining_bytes -= to_read;
+        }
+        full_base_ptr = full_base_cache.data();
+        diskann::cout << "Loaded full base file into memory cache." << std::endl;
+    }
+    catch (const std::bad_alloc &)
+    {
+        diskann::cout << "Full base cache allocation failed. Falling back to block cache." << std::endl;
+        full_base_cache.clear();
+        full_base_cache.shrink_to_fit();
+        full_base_ptr = nullptr;
+    }
+
+    std::ifstream base_block_reader(base_file, std::ios::binary);
+    if (!base_block_reader)
+        throw ANNException("Failed to open base file for block cache.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    uint64_t cached_block_start = std::numeric_limits<uint64_t>::max();
+    size_t cached_block_count = 0;
+    std::vector<T> block_cache(cache_block_points * ndims_64);
+
+    auto load_block = [&](uint64_t start_id) {
+        size_t count = (size_t)std::min<uint64_t>(cache_block_points, npts_64 - start_id);
+        const uint64_t offset = 2ull * sizeof(uint32_t) + start_id * (uint64_t)vec_bytes;
+        base_block_reader.seekg((std::streamoff)offset, std::ios::beg);
+        base_block_reader.read((char *)block_cache.data(), (std::streamsize)(count * ndims_64 * sizeof(T)));
+        if (!base_block_reader)
+        {
+            throw ANNException("Failed to read base block for cache.", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+        cached_block_start = start_id;
+        cached_block_count = count;
+    };
 
     // read vamana metadata
     size_t actual_file_size = get_file_size(mem_index_path);
@@ -979,24 +1089,25 @@ void create_new_graph_layout(const std::string base_file,
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << std::endl;
 
-    // build a nbr table with old id 
-    std::vector<std::vector<uint32_t>> nbrs_list(npts);
-    std::vector<uint32_t> degree_list(npts); 
+    // build a flat nbr table with old id
+    std::vector<uint32_t> degree_list(npts);
+    std::vector<uint32_t> nbrs_flat((size_t)npts * (size_t)width_u32);
     
+    diskann::cout << "Processing neighbor list" << std::endl;
     for(uint32_t i = 0; i < npts; i++) {
         uint32_t nnbrs;
         vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));
         degree_list[i] = nnbrs;
         
-        std::vector<uint32_t> neighbors(std::min(nnbrs, width_u32));
-        vamana_reader.read((char *)neighbors.data(), neighbors.size() * sizeof(uint32_t));
+        uint32_t stored_nbrs = (std::min)(nnbrs, width_u32);
+        uint32_t *nbr_row = nbrs_flat.data() + (size_t)i * (size_t)width_u32;
+        vamana_reader.read((char *)nbr_row, stored_nbrs * sizeof(uint32_t));
         
         // skip nbrs over degree
         if(nnbrs > width_u32) {
             vamana_reader.seekg((nnbrs - width_u32) * sizeof(uint32_t), std::ios::cur);
         }
-        
-        nbrs_list[i] = neighbors;
+        degree_list[i] = stored_nbrs;
     }
 
     // compute how many nodes can we put in a sector
@@ -1004,6 +1115,8 @@ void create_new_graph_layout(const std::string base_file,
     if (nnodes_per_sector == 0) {
         throw ANNException("Node size is larger than sector size", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
+    diskann::cout << "Neighbor list done..." << std::endl;
+    diskann::cout << "Now reconstructing write order" << std::endl;
 
     // BFS-clustering algorithm
     std::vector<bool> visited(npts, false);
@@ -1049,8 +1162,11 @@ void create_new_graph_layout(const std::string base_file,
         uint32_t space_left = (current_sector_usage == 0) ? 0 : (nnodes_per_sector - current_sector_usage);
 
         // get current nbrs
-        for(uint32_t neighbor : nbrs_list[current]) 
+        uint32_t *nbr_row = nbrs_flat.data() + (size_t)current * (size_t)width_u32;
+        uint32_t stored_nbrs = degree_list[current];
+        for(uint32_t j = 0; j < stored_nbrs; ++j)
         {
+            uint32_t neighbor = nbr_row[j];
             if(neighbor < npts && !visited[neighbor])
             {
                 visited[neighbor] = true;
@@ -1074,6 +1190,7 @@ void create_new_graph_layout(const std::string base_file,
         throw ANNException("BFS did not visit all nodes", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
 
+    diskann::cout << "Build a oldtonew mapping table" << std::endl;
     // build oldtonew mapping table
     std::vector<uint32_t> old_to_new(npts);
     for(uint32_t i = 0; i < npts; i++) {
@@ -1093,6 +1210,7 @@ void create_new_graph_layout(const std::string base_file,
     uint32_t *nhood_buf = (uint32_t *)(node_buf.get() + (ndims_64 * sizeof(T)) + sizeof(uint32_t));
 
     // write metadata
+    diskann::cout << "write metadata" << std::endl;
     std::vector<uint64_t> output_file_meta;
     output_file_meta.push_back(npts_64);
     output_file_meta.push_back(ndims_64);
@@ -1105,6 +1223,7 @@ void create_new_graph_layout(const std::string base_file,
     output_file_meta.push_back((n_sectors + 1) * defaults::SECTOR_LEN); // 文件大小
 
     diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+    diskann::cout << "write metadata done, start to write bfs order" << std::endl;
 
     // write as BFS order
     uint64_t cur_sector = 0;
@@ -1113,18 +1232,36 @@ void create_new_graph_layout(const std::string base_file,
         
         // read nhood
         nnbrs = degree_list[original_node_id];
-        std::vector<uint32_t> original_neighbors = nbrs_list[original_node_id];
-        
-        // convert nbrs'id 
+        uint32_t *nbr_row = nbrs_flat.data() + (size_t)original_node_id * (size_t)width_u32;
+        uint32_t stored_nbrs = degree_list[original_node_id];
+
+        // convert nbrs'id
         std::vector<uint32_t> new_neighbors;
-        for(uint32_t old_neighbor : original_neighbors) {
+        new_neighbors.reserve(stored_nbrs);
+        for(uint32_t j = 0; j < stored_nbrs; ++j) {
+            uint32_t old_neighbor = nbr_row[j];
             if(old_neighbor < npts) {
                 new_neighbors.push_back(old_to_new[old_neighbor]);
             }
         }
         
         // write vector
-        memcpy(node_buf.get(), coordinates.data() + original_node_id * ndims, ndims * sizeof(T));
+        const T *vec = nullptr;
+        if (full_base_ptr != nullptr)
+        {
+            vec = full_base_ptr + (uint64_t)original_node_id * ndims_64;
+        }
+        else
+        {
+            if (original_node_id < cached_block_start ||
+                original_node_id >= cached_block_start + cached_block_count)
+            {
+                uint64_t block_start = (original_node_id / cache_block_points) * cache_block_points;
+                load_block(block_start);
+            }
+            vec = block_cache.data() + (uint64_t)(original_node_id - cached_block_start) * ndims_64;
+        }
+        memcpy(node_buf.get(), vec, ndims * sizeof(T));
         
         // write degree
         *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = 
@@ -1160,7 +1297,8 @@ void create_new_graph_layout(const std::string base_file,
     }
 
     diskann_writer.close();
-    
+
+    diskann::cout << "reordering pq table" << std::endl;
     reorder_pq_table_by_old_to_new(pq_old_path, pq_tmp_path, old_to_new);
 
     // 用 tmp 替换旧 PQ：Windows 下 rename 不能覆盖，需要先 remove
@@ -1664,11 +1802,18 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 #endif
     // Whether it is cosine or inner product, we still L2 metric due to the pre-processing.
     timer.reset();
-    diskann::build_merged_vamana_index<T, LabelT>(data_file_to_use.c_str(), diskann::Metric::L2, L, R, p_val,
-                                                  indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
-                                                  build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
-                                                  labels_to_medoids_path, universal_label, Lf);
-    diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
+    if (mem_index_matches(mem_index_path))
+    {
+        diskann::cout << "Vamana index files exist and match expected size. Skipping Vamana build." << std::endl;
+    }
+    else
+    {
+        diskann::build_merged_vamana_index<T, LabelT>(data_file_to_use.c_str(), diskann::Metric::L2, L, R, p_val,
+                                                      indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
+                                                      build_pq_bytes, use_opq, num_threads, use_filters,
+                                                      labels_file_to_use, labels_to_medoids_path, universal_label, Lf);
+        diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
+    }
 
     timer.reset();
     if(use_graph_aware_layout){

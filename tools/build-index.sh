@@ -10,11 +10,11 @@ fi
 # 直接执行命令
 ./build/apps/build_disk_index --data_type float \
                         --dist_fn l2 \
-                        --data_path ./dataset/sift1b-float/sift1b_10m.bin \
-                        --index_path_prefix ./index/disk_index_sift10m_R32_L50_A1.2_QD8_16KB \
+                        --data_path ./dataset/sift1b_1m.bin \
+                        --index_path_prefix ./index/disk_index_sift1m_R32_L50_A1.2_QD8_64KB \
                         -R 32 \
                         -L 50 \
-                        -B 10 \
-                        -M 10 \
+                        -B 90 \
+                        -M 90 \
                         --QD 8 \
                         --use_graph_aware_layout 1

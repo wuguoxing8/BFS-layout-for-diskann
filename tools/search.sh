@@ -29,7 +29,7 @@ dd if=$GARBAGE_FILE of=/dev/null bs=1G iflag=direct status=progress
 # ==========================================
 echo "Step 3: Flushing OS file system cache..."
 sync
-echo 3 > /proc/sys/vm/drop_caches
+echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
 
 echo "All Caches Flushed. Starting Benchmark..."
 
@@ -39,9 +39,10 @@ echo "All Caches Flushed. Starting Benchmark..."
 ./build/apps/search_disk_index \
   --data_type float \
   --dist_fn l2 \
-  --index_path_prefix index/disk_index_sift10m_R32_L50_A1.2_QD8_16KB \
-  --query_file dataset/sift1b-float/sift1b_query_float.bin \
-  --gt_file dataset/sift1b-float/sift1b_10m_gt100.bin \
+  --index_path_prefix ./index/disk_index_sift100m_R32_L50_A1.2_QD8_64KB \
+  --query_file dataset/sift1b_query_float.bin \
+  --gt_file dataset/sift1b_100m_gt100.bin \
   -K 10 \
-  -L 10 30 50 100 \
-  --result_path ./res/disk_index_sift10m_R32_L50_A1.2_QD8_16KB
+  -L 1500 \
+  -T 16 \
+  --result_path ./res/disk_index_sift100m_R32_L50_A1.2_QD8_64KB

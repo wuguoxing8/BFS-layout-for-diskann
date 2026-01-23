@@ -284,7 +284,13 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
         
         auto io_us_001 = diskann::get_percentile_stats<float>(stats, query_num, 0.001, 
-                                                         [](const diskann::QueryStats &stats) { return stats.io_us; });                                                  
+                                                         [](const diskann::QueryStats &stats) { return stats.io_us; });   
+
+        auto id_converted = diskann::get_total_stats<float>(stats, query_num, 
+                                                         [](const diskann::QueryStats &stats) { return stats.n_id_converted; });   
+        
+        auto same_medoid = diskann::get_total_stats<float>(stats, query_num, 
+                                                         [](const diskann::QueryStats &stats) { return stats.n_medoid_same; });   
         double recall = 0;
     
         if (calc_recall_flag)
@@ -310,6 +316,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::cout << "99.9ios: " << ios_999 << std::endl;
         diskann::cout << "Mean ios: " << mean_ios << std::endl;
         diskann::cout << "0.1ios: " << ios_001 << std::endl;
+        // diskann::cout << "Number id converted: " << id_converted << std::endl;
+        // diskann::cout << "Same medoid counts: " << same_medoid << std::endl;
         delete[] stats;
     }
 

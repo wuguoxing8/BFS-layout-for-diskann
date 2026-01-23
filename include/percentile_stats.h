@@ -36,6 +36,9 @@ struct QueryStats
     unsigned n_cmps = 0;       // # cmps
     unsigned n_cache_hits = 0; // # cache_hits
     unsigned n_hops = 0;       // # search hops
+
+    unsigned n_id_converted = 0; // check missing id
+    unsigned n_medoid_same = 0;
 };
 
 template <typename T>
@@ -64,5 +67,16 @@ inline double get_mean_stats(QueryStats *stats, uint64_t len, const std::functio
         avg += (double)member_fn(stats[i]);
     }
     return avg / len;
+}
+
+template <typename T>
+inline double get_total_stats(QueryStats *stats, uint64_t len, const std::function<T(const QueryStats &)> &member_fn)
+{
+    double tol = 0;
+    for (uint64_t i = 0; i < len; i++)
+    {
+        tol += (double)member_fn(stats[i]);
+    }
+    return tol;
 }
 } // namespace diskann

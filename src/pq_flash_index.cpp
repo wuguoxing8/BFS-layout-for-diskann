@@ -1408,6 +1408,43 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     compute_dists(&best_medoid, 1, dist_scratch);
     retset.insert(Neighbor(best_medoid, dist_scratch[0]));
     visited.insert(best_medoid);
+//     if(best_medoid == _medoids[0]) stats->n_medoid_same++;
+    const bool enable_id_convert = true;
+//     uint32_t medoid_old_id = std::numeric_limits<uint32_t>::max();
+//     if (enable_id_convert && this->_num_medoids > 0)
+//     {
+//         const uint64_t read_len = num_sector_per_nodes * defaults::SECTOR_LEN;
+//         char *medoid_buf = nullptr;
+//         alloc_aligned((void **)&medoid_buf, read_len, defaults::SECTOR_LEN);
+//         AlignedRead medoid_read;
+//         medoid_read.offset = get_node_sector((size_t)best_medoid) * defaults::SECTOR_LEN;
+//         medoid_read.len = read_len;
+//         medoid_read.buf = medoid_buf;
+//         std::vector<AlignedRead> medoid_reads;
+//         medoid_reads.push_back(medoid_read);
+
+// #ifdef USE_BING_INFRA
+//         reader->read(medoid_reads, ctx, true);
+// #else
+//         reader->read(medoid_reads, ctx);
+// #endif
+
+//         char *node_disk_buf = offset_to_node(medoid_buf, best_medoid);
+//         uint32_t *node_nhood = offset_to_node_nhood(node_disk_buf);
+//         uint32_t *old_id_ptr = node_nhood + _max_degree + 1;
+//         uint32_t old_id = *old_id_ptr;
+//         medoid_old_id = old_id;
+
+//         static std::atomic<bool> reported(false);
+//         bool expected = false;
+//         if (reported.compare_exchange_strong(expected, true))
+//         {
+//             diskann::cout << "Medoid old_id: " << old_id << " (best_medoid new_id=" << best_medoid << ")"
+//                           << std::endl;
+//         }
+
+//         aligned_free(medoid_buf);
+//     }
 
     uint32_t cmps = 0;
     uint32_t hops = 0;
@@ -1426,7 +1463,11 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     sector_groups.reserve(2 * beam_width);
     std::unordered_map<uint64_t, std::vector<char>> local_sector_cache;
     local_sector_cache.reserve(1024); 
-    tsl::robin_map<uint32_t, uint32_t> local_new_to_old;
+    tsl::robin_map<uint32_t,uint32_t>local_new_to_old;
+    // if (enable_id_convert && medoid_old_id != std::numeric_limits<uint32_t>::max())
+    // {
+    //     local_new_to_old[best_medoid] = medoid_old_id;
+    // }
 
     while (retset.has_unexpanded_node() && num_ios < io_limit)
     {
@@ -1629,9 +1670,12 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
 
                     T *node_fp_coords = offset_to_node_coords(node_disk_buf);
 
-                    uint32_t * old_id_buf = node_nbrs + _max_degree;
-                    uint32_t original_node_id = *old_id_buf;
-                    local_new_to_old[target_node] = original_node_id;
+                    if (enable_id_convert)
+                    {
+                        uint32_t *old_id_buf = node_nbrs + _max_degree;
+                        uint32_t original_node_id = *old_id_buf;
+                        local_new_to_old[target_node] = original_node_id;
+                    }
 
                     memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
 
@@ -1755,15 +1799,22 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     }
     // convert id
     
-    for (uint64_t i = 0; i < k_search; i++) {
-        uint32_t old_id, new_id = full_retset[i].id;
-        
-        // 优先查本次查询的映射
-        auto it = local_new_to_old.find(new_id);
-        if (it != local_new_to_old.end()) {
-            old_id = it->second;
-            Neighbor old(old_id, full_retset[i].distance);
-            full_retset[i] = old;
+    if (enable_id_convert)
+    {
+        for (uint64_t i = 0; i < k_search; i++)
+        {
+            uint32_t old_id, new_id = full_retset[i].id;
+
+            // 优先查本次查询的映射
+            auto it = local_new_to_old.find(new_id);
+            if (it != local_new_to_old.end())
+            {
+                old_id = it->second;
+                Neighbor old(old_id, full_retset[i].distance);
+                full_retset[i] = old;
+
+                stats->n_id_converted++;
+            }
         }
     }
 
