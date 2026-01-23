@@ -307,7 +307,7 @@ endif()
 
 if (UNIT_TEST)
     enable_testing()
-    add_subdirectory(tests)
+    # tests removed for minimal build
 endif()
 
 if (MSVC)
@@ -323,11 +323,11 @@ if (RESTAPI)
         link_libraries("${DISKANN_CPPRESTSDK}/x64/lib/cpprest142_2_10.lib")
         include_directories("${DISKANN_CPPRESTSDK}/include")
     endif()
-    add_subdirectory(apps/restapi)
+    # restapi removed for minimal build
 endif()
 
 include(clang-format.cmake)
 
 if(PYBIND)
-    add_subdirectory(python)
+    # python bindings removed for minimal build
 endif()
