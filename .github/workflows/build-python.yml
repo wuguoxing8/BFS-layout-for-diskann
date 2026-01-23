@@ -3,6 +3,7 @@ on: [workflow_call]
 jobs:
   linux-build:
     name: Python - Ubuntu - ${{matrix.cibw-identifier}}
+    if: ${{ hashFiles('python/src/**') != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +23,7 @@ jobs:
           cibw-identifier: ${{matrix.cibw-identifier}}
   windows-build:
     name: Python - Windows - ${{matrix.cibw-identifier}}
+    if: ${{ hashFiles('python/src/**') != '' }}
     strategy:
       fail-fast: false
       matrix:

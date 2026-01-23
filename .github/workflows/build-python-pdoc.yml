@@ -2,6 +2,7 @@ name: DiskANN Build PDoc Documentation
 on: [workflow_call]
 jobs:
   build-reference-documentation:
+    if: ${{ hashFiles('python/src/**') != '' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
