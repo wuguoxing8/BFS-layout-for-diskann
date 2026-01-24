@@ -11,7 +11,7 @@ fi
 ./build/apps/build_disk_index --data_type float \
                         --dist_fn l2 \
                         --data_path ./dataset/sift1b_1m.bin \
-                        --index_path_prefix ./index/disk_index_sift1m_R32_L50_A1.2_QD8_64KB \
+                        --index_path_prefix ./index/disk_index_sift1m_R32_L50_A1.2_QD8_64KB_1MB \
                         -R 32 \
                         -L 50 \
                         -B 90 \

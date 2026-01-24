@@ -98,8 +98,8 @@ template <typename T> SSDQueryScratch<T>::SSDQueryScratch(size_t aligned_dim, si
     size_t coord_alloc_size = ROUND_UP(sizeof(T) * aligned_dim, 256);
 
     diskann::alloc_aligned((void **)&coord_scratch, coord_alloc_size, 256);
-    diskann::alloc_aligned((void **)&sector_scratch, defaults::MAX_N_SECTOR_READS * defaults::SECTOR_LEN,
-                           defaults::SECTOR_LEN);
+    sector_capacity_bytes = defaults::MAX_N_SECTOR_READS * defaults::SECTOR_LEN;
+    diskann::alloc_aligned((void **)&sector_scratch, sector_capacity_bytes, defaults::SECTOR_LEN);
     diskann::alloc_aligned((void **)&this->_aligned_query_T, aligned_dim * sizeof(T), 8 * sizeof(T));
 
     this->_pq_scratch = new PQScratch<T>(defaults::MAX_GRAPH_DEGREE, aligned_dim);
@@ -118,6 +118,17 @@ template <typename T> SSDQueryScratch<T>::~SSDQueryScratch()
     diskann::aligned_free((void *)this->_aligned_query_T);
 
     delete this->_pq_scratch;
+}
+
+template <typename T> void SSDQueryScratch<T>::ensure_sector_capacity(size_t bytes)
+{
+    if (bytes <= sector_capacity_bytes)
+        return;
+    if (sector_scratch != nullptr)
+        diskann::aligned_free((void *)sector_scratch);
+    diskann::alloc_aligned((void **)&sector_scratch, bytes, defaults::SECTOR_LEN);
+    sector_capacity_bytes = bytes;
+    sector_idx = 0;
 }
 
 template <typename T>

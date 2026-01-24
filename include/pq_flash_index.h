@@ -138,6 +138,10 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
     // returns region of `node_buf` containing [COORD(T)]
     DISKANN_DLLEXPORT T *offset_to_node_coords(char *node_buf);
 
+    // compute IO window for a node (small-block aligned)
+    DISKANN_DLLEXPORT void compute_node_io(uint64_t node_id, uint64_t &io_offset, uint64_t &io_len,
+                                           uint64_t &buf_offset) const;
+
     // index info for multi-node sectors
     // nhood of node `i` is in sector: [i / nnodes_per_sector]
     // offset in sector: [(i % nnodes_per_sector) * max_node_len]
@@ -239,8 +243,12 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
     // Set to a larger value than the actual header to accommodate
     // any additions we make to the header. This is an outer limit
     // on how big the header can be.
-    static const int HEADER_SIZE = defaults::SECTOR_LEN;
+    static const int HEADER_SIZE = defaults::ALIGNED_BLOCK_LEN;
     char *getHeaderBytes();
 #endif
+
+    // two-level block sizing
+    uint64_t _block_len_big = defaults::ALIGNED_BLOCK_LEN; // layout block size (write side)
+    const uint64_t _io_block_len = defaults::SECTOR_LEN;   // read I/O granularity
 };
 } // namespace diskann

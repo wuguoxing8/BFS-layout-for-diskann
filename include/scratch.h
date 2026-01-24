@@ -143,8 +143,9 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
   public:
     T *coord_scratch = nullptr; // MUST BE AT LEAST [sizeof(T) * data_dim]
 
-    char *sector_scratch = nullptr; // MUST BE AT LEAST [MAX_N_SECTOR_READS * SECTOR_LEN]
-    size_t sector_idx = 0;          // index of next [SECTOR_LEN] scratch to use
+    char *sector_scratch = nullptr; // aligned to SECTOR_LEN
+    size_t sector_capacity_bytes = 0;
+    size_t sector_idx = 0;          // offset (in bytes) of next scratch slot
 
     tsl::robin_set<size_t> visited;
     NeighborPriorityQueue retset;
@@ -154,6 +155,7 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
     ~SSDQueryScratch();
 
     void reset();
+    void ensure_sector_capacity(size_t bytes);
 };
 
 template <typename T> class SSDThreadData

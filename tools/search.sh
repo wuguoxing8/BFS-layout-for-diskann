@@ -39,10 +39,10 @@ echo "All Caches Flushed. Starting Benchmark..."
 ./build/apps/search_disk_index \
   --data_type float \
   --dist_fn l2 \
-  --index_path_prefix ./index/disk_index_sift100m_R32_L50_A1.2_QD8_64KB \
+  --index_path_prefix ./index/disk_index_sift1m_R32_L50_A1.2_QD8_64KB_1MB \
   --query_file dataset/sift1b_query_float.bin \
-  --gt_file dataset/sift1b_100m_gt100.bin \
+  --gt_file dataset/sift1b_1m_gt100.bin \
   -K 10 \
-  -L 1500 \
+  -L 100 \
   -T 16 \
-  --result_path ./res/disk_index_sift100m_R32_L50_A1.2_QD8_64KB
+  --result_path ./res/disk_index_sift1m_R32_L50_A1.2_QD8_64KB_1MB

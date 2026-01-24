@@ -291,6 +291,22 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         
         auto same_medoid = diskann::get_total_stats<float>(stats, query_num, 
                                                          [](const diskann::QueryStats &stats) { return stats.n_medoid_same; });   
+        auto sector_cache_hits = diskann::get_total_stats<float>(stats, query_num,
+                                                                 [](const diskann::QueryStats &stats) {
+                                                                     return stats.n_sector_cache_hits;
+                                                                 });
+        auto sector_cache_lookups = diskann::get_total_stats<float>(stats, query_num,
+                                                                    [](const diskann::QueryStats &stats) {
+                                                                        return stats.n_sector_cache_lookups;
+                                                                    });
+        auto sector_cache_hit_sectors = diskann::get_total_stats<float>(stats, query_num,
+                                                                        [](const diskann::QueryStats &stats) {
+                                                                            return stats.n_sector_cache_hit_sectors;
+                                                                        });
+        auto sector_cache_total_sectors = diskann::get_total_stats<float>(stats, query_num,
+                                                                          [](const diskann::QueryStats &stats) {
+                                                                              return stats.n_sector_cache_total_sectors;
+                                                                          });
         double recall = 0;
     
         if (calc_recall_flag)
@@ -316,6 +332,14 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::cout << "99.9ios: " << ios_999 << std::endl;
         diskann::cout << "Mean ios: " << mean_ios << std::endl;
         diskann::cout << "0.1ios: " << ios_001 << std::endl;
+        if (sector_cache_lookups > 0)
+        {
+            double node_hit_rate = sector_cache_hits / sector_cache_lookups;
+            double sector_hit_rate =
+                sector_cache_total_sectors > 0 ? (sector_cache_hit_sectors / sector_cache_total_sectors) : 0.0;
+            diskann::cout << "Sector-cache hit rate (nodes): " << node_hit_rate << std::endl;
+            diskann::cout << "Sector-cache hit rate (sectors): " << sector_hit_rate << std::endl;
+        }
         // diskann::cout << "Number id converted: " << id_converted << std::endl;
         // diskann::cout << "Same medoid counts: " << same_medoid << std::endl;
         delete[] stats;

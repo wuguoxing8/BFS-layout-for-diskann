@@ -1083,7 +1083,7 @@ void create_new_graph_layout(const std::string base_file,
 
     medoid = (uint64_t)medoid_u32;
     uint64_t max_node_len = (((uint64_t)width_u32 + 2) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
-    uint64_t nnodes_per_sector = defaults::SECTOR_LEN / max_node_len;
+    uint64_t nnodes_per_sector = defaults::ALIGNED_BLOCK_LEN / max_node_len;
 
     diskann::cout << "medoid: " << medoid << std::endl;
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
@@ -1200,11 +1200,11 @@ void create_new_graph_layout(const std::string base_file,
     // calculate nsectors
     uint64_t n_sectors = nnodes_per_sector > 0 ? 
         ROUND_UP(npts_64, nnodes_per_sector) / nnodes_per_sector :
-        npts_64 * DIV_ROUND_UP(max_node_len, defaults::SECTOR_LEN);
+        npts_64 * DIV_ROUND_UP(max_node_len, defaults::ALIGNED_BLOCK_LEN);
 
     // create output stream
     cached_ofstream diskann_writer(output_file, write_blk_size);
-    std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
+    std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::ALIGNED_BLOCK_LEN);
     std::unique_ptr<char[]> node_buf = std::make_unique<char[]>(max_node_len);
     uint32_t &nnbrs = *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T));
     uint32_t *nhood_buf = (uint32_t *)(node_buf.get() + (ndims_64 * sizeof(T)) + sizeof(uint32_t));
@@ -1220,9 +1220,9 @@ void create_new_graph_layout(const std::string base_file,
     output_file_meta.push_back(vamana_frozen_num);
     output_file_meta.push_back(0); 
     output_file_meta.push_back((uint64_t)false);
-    output_file_meta.push_back((n_sectors + 1) * defaults::SECTOR_LEN); // 文件大小
+    output_file_meta.push_back((n_sectors + 1) * defaults::ALIGNED_BLOCK_LEN); // 文件大小
 
-    diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+    diskann_writer.write(sector_buf.get(), defaults::ALIGNED_BLOCK_LEN);
     diskann::cout << "write metadata done, start to write bfs order" << std::endl;
 
     // write as BFS order
@@ -1244,6 +1244,8 @@ void create_new_graph_layout(const std::string base_file,
                 new_neighbors.push_back(old_to_new[old_neighbor]);
             }
         }
+        // Sort neighbors for deterministic layout before truncation
+        std::sort(new_neighbors.begin(), new_neighbors.end());
         
         // write vector
         const T *vec = nullptr;
@@ -1287,7 +1289,7 @@ void create_new_graph_layout(const std::string base_file,
                 memset(sector_node_buf + max_node_len, 0, 
                        (nnodes_per_sector - sector_node_id - 1) * max_node_len);
             }
-            diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+            diskann_writer.write(sector_buf.get(), defaults::ALIGNED_BLOCK_LEN);
             cur_sector++;
             
             if(cur_sector % 100000 == 0) {

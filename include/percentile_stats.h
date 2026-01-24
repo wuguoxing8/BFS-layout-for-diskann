@@ -37,6 +37,11 @@ struct QueryStats
     unsigned n_cache_hits = 0; // # cache_hits
     unsigned n_hops = 0;       // # search hops
 
+    unsigned n_sector_cache_hits = 0;          // # node-level hits in sector cache
+    unsigned n_sector_cache_lookups = 0;       // # node-level lookups in sector cache
+    unsigned n_sector_cache_hit_sectors = 0;   // # small sectors served from cache
+    unsigned n_sector_cache_total_sectors = 0; // # small sectors requested
+
     unsigned n_id_converted = 0; // check missing id
     unsigned n_medoid_same = 0;
 };

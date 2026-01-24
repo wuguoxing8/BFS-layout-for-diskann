@@ -99,10 +99,31 @@ template <typename T, typename LabelT> PQFlashIndex<T, LabelT>::~PQFlashIndex()
     }
 }
 
+// return the large-block index for node_id
 template <typename T, typename LabelT> inline uint64_t PQFlashIndex<T, LabelT>::get_node_sector(uint64_t node_id)
 {
-    return 1 + (_nnodes_per_sector > 0 ? node_id / _nnodes_per_sector
-                                       : node_id * DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN));
+    return 1 + (node_id / _nnodes_per_sector);
+}
+
+// compute aligned IO window for a node; outputs file offset, read length, and buffer offset
+template <typename T, typename LabelT>
+inline void PQFlashIndex<T, LabelT>::compute_node_io(uint64_t node_id, uint64_t &io_offset, uint64_t &io_len,
+                                                     uint64_t &buf_offset) const
+{
+    uint64_t big_block = node_id / _nnodes_per_sector;
+    uint64_t intra = (node_id % _nnodes_per_sector) * _max_node_len;
+    // +1 block to skip the metadata/header block at file start
+    uint64_t start_byte = (1 + big_block) * _block_len_big + intra;
+
+    if (intra + _max_node_len > _block_len_big)
+    {
+        throw ANNException("Node spans multiple aligned blocks; layout/read mismatch.", -1, __FUNCSIG__, __FILE__,
+                           __LINE__);
+    }
+
+    io_offset = (start_byte / _io_block_len) * _io_block_len; // floor to small block
+    buf_offset = start_byte - io_offset;
+    io_len = ROUND_UP(buf_offset + _max_node_len, _io_block_len);
 }
 
 template <typename T, typename LabelT>
@@ -149,18 +170,23 @@ std::vector<bool> PQFlashIndex<T, LabelT>::read_nodes(const std::vector<uint32_t
     std::vector<bool> retval(node_ids.size(), true);
 
     char *buf = nullptr;
-    auto num_sectors = _nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
-    alloc_aligned((void **)&buf, node_ids.size() * num_sectors * defaults::SECTOR_LEN, defaults::SECTOR_LEN);
+    const uint64_t node_span = ROUND_UP(_max_node_len + (_io_block_len - 1), _io_block_len);
+    alloc_aligned((void **)&buf, node_ids.size() * node_span, _io_block_len);
 
     // create read requests
+    std::vector<uint64_t> buf_offsets(node_ids.size());
     for (size_t i = 0; i < node_ids.size(); ++i)
     {
         auto node_id = node_ids[i];
 
         AlignedRead read;
-        read.len = num_sectors * defaults::SECTOR_LEN;
-        read.buf = buf + i * num_sectors * defaults::SECTOR_LEN;
-        read.offset = get_node_sector(node_id) * defaults::SECTOR_LEN;
+        uint64_t io_off = 0, io_len = 0, buf_off = 0;
+        compute_node_io(node_id, io_off, io_len, buf_off);
+
+        read.len = io_len;
+        read.buf = buf + i * node_span;
+        read.offset = io_off;
+        buf_offsets[i] = buf_off;
         read_reqs.push_back(read);
     }
 
@@ -182,7 +208,7 @@ std::vector<bool> PQFlashIndex<T, LabelT>::read_nodes(const std::vector<uint32_t
         }
 #endif
 
-        char *node_buf = offset_to_node((char *)read_reqs[i].buf, node_ids[i]);
+        char *node_buf = (char *)read_reqs[i].buf + buf_offsets[i];
 
         if (coord_buffers[i] != nullptr)
         {
@@ -986,26 +1012,17 @@ int PQFlashIndex<T, LabelT>::load_from_separate_paths(uint32_t num_threads, cons
     }
 
     std::string disk_pq_pivots_path = this->_disk_index_file + "_pq_pivots.bin";
+    // Force disk-PQ off for this build/layout
+    _use_disk_index_pq = false;
 #ifdef EXEC_ENV_OLS
     if (files.fileExists(disk_pq_pivots_path))
     {
-        _use_disk_index_pq = true;
-        // giving 0 chunks to make the _pq_table infer from the
-        // chunk_offsets file the correct value
-        _disk_pq_table.load_pq_centroid_bin(files, disk_pq_pivots_path.c_str(), 0);
+        diskann::cout << "Disk PQ pivots found but disk-PQ is disabled." << std::endl;
 #else
     if (file_exists(disk_pq_pivots_path))
     {
-        _use_disk_index_pq = true;
-        // giving 0 chunks to make the _pq_table infer from the
-        // chunk_offsets file the correct value
-        _disk_pq_table.load_pq_centroid_bin(disk_pq_pivots_path.c_str(), 0);
+        diskann::cout << "Disk PQ pivots found but disk-PQ is disabled." << std::endl;
 #endif
-        _disk_pq_n_chunks = _disk_pq_table.get_num_chunks();
-        _disk_bytes_per_point =
-            _disk_pq_n_chunks * sizeof(uint8_t); // revising disk_bytes_per_point since DISK PQ is used.
-        diskann::cout << "Disk index uses PQ data compressed down to " << _disk_pq_n_chunks << " bytes per point."
-                      << std::endl;
     }
 
 // read index metadata
@@ -1330,10 +1347,12 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     _mm_prefetch((char *)data_buf, _MM_HINT_T1);
 
     // sector scratch
+    const uint64_t node_read_span = ROUND_UP(_max_node_len + (_io_block_len - 1), _io_block_len);
+    if (_block_len_big % _io_block_len != 0)
+        throw ANNException("ALIGNED_BLOCK_LEN must be a multiple of SECTOR_LEN.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    query_scratch->ensure_sector_capacity((size_t)beam_width * (size_t)node_read_span);
     char *sector_scratch = query_scratch->sector_scratch;
     uint64_t &sector_scratch_idx = query_scratch->sector_idx;
-    const uint64_t num_sectors_per_node =
-        _nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
 
     Timer pq_timer;
 
@@ -1453,17 +1472,73 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     // cleared every iteration
     std::vector<uint32_t> frontier;
     frontier.reserve(2 * beam_width);
-    std::vector<std::pair<uint64_t, char *>> frontier_nhoods;
+    struct NodeReadBuf
+    {
+        uint32_t node_id;
+        uint64_t io_offset;
+        uint64_t buf_offset;
+        uint64_t buf_len;
+        char *buf1;
+        char *buf2;
+        bool split;
+    };
+    struct NodeReadInfo
+    {
+        uint32_t node_id;
+        uint64_t io_offset;
+        uint64_t io_len;
+        uint64_t buf_offset;
+        uint64_t buf_len;
+        char *buf;
+        uint64_t merged_buf_offset;
+    };
+    struct SectorCache
+    {
+        size_t block_len;
+        tsl::robin_map<uint64_t, char *> map;
+        std::vector<char *> bufs;
+
+        explicit SectorCache(size_t blk_len) : block_len(blk_len) {}
+        ~SectorCache()
+        {
+            for (auto buf : bufs)
+                diskann::aligned_free(buf);
+        }
+
+        char *get(uint64_t off)
+        {
+            auto it = map.find(off);
+            if (it == map.end())
+                return nullptr;
+            return it->second;
+        }
+
+        void put(uint64_t off, const char *src)
+        {
+            if (map.find(off) != map.end())
+                return;
+            char *buf = nullptr;
+            diskann::alloc_aligned((void **)&buf, block_len, block_len);
+            memcpy(buf, src, block_len);
+            bufs.push_back(buf);
+            map[off] = buf;
+        }
+    };
+    std::vector<NodeReadBuf> frontier_nhoods;
     frontier_nhoods.reserve(2 * beam_width);
+    std::vector<NodeReadInfo> frontier_read_infos;
+    frontier_read_infos.reserve(2 * beam_width);
     std::vector<AlignedRead> frontier_read_reqs;
     frontier_read_reqs.reserve(2 * beam_width);
+    std::vector<std::vector<size_t>> read_to_nodes;
     std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached_nhoods;
     cached_nhoods.reserve(2 * beam_width);
-    std::vector<std::pair<uint64_t, uint32_t>> sector_groups;
-    sector_groups.reserve(2 * beam_width);
-    std::unordered_map<uint64_t, std::vector<char>> local_sector_cache;
-    local_sector_cache.reserve(1024); 
     tsl::robin_map<uint32_t,uint32_t>local_new_to_old;
+    std::vector<NodeReadBuf> cached_frontier_nhoods;
+    cached_frontier_nhoods.reserve(2 * beam_width);
+    SectorCache sector_cache(_io_block_len);
+    const bool enable_sector_cache = false;
+
     // if (enable_id_convert && medoid_old_id != std::numeric_limits<uint32_t>::max())
     // {
     //     local_new_to_old[best_medoid] = medoid_old_id;
@@ -1473,17 +1548,13 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     {
         // clear iteration state
         frontier.clear();
+        cached_frontier_nhoods.clear();
         frontier_nhoods.clear();
+        frontier_read_infos.clear();
         frontier_read_reqs.clear();
+        read_to_nodes.clear();
         cached_nhoods.clear();
-        sector_groups.clear(); 
         sector_scratch_idx = 0;
-
-        // every time read page length or a whole node
-        const uint64_t read_len = (uint64_t)num_sectors_per_node * (uint64_t)defaults::SECTOR_LEN;
-
-        std::vector<std::pair<uint64_t, char*>> miss_sectors;
-        miss_sectors.reserve(2 * beam_width);
 
         // find new beam
         uint32_t num_seen = 0;
@@ -1510,53 +1581,188 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 reinterpret_cast<std::atomic<uint32_t> &>(this->_node_visit_counter[nbr.id].second).fetch_add(1);
             }
         }
-        // read frontiers
+        // read frontiers (per-node, small-block aligned), then merge overlapping/contiguous IOs
         if (!frontier.empty())
         {
             if (stats != nullptr) stats->n_hops++;
-            
-            // group by sector
-            for (auto node_id : frontier) 
+
+            for (auto node_id : frontier)
             {
-                sector_groups.push_back({get_node_sector((size_t)node_id), node_id});
+                uint64_t io_off = 0, io_len = 0, buf_off = 0;
+                compute_node_io(node_id, io_off, io_len, buf_off);
+                if (enable_sector_cache)
+                {
+                    if (stats != nullptr)
+                    {
+                        stats->n_sector_cache_lookups++;
+                        stats->n_sector_cache_total_sectors += (unsigned)(io_len / _io_block_len);
+                    }
+                    bool cache_hit = true;
+                    for (uint64_t off = 0; off < io_len; off += _io_block_len)
+                    {
+                        if (sector_cache.get(io_off + off) == nullptr)
+                        {
+                            cache_hit = false;
+                            break;
+                        }
+                    }
+                    if (cache_hit)
+                    {
+                        if (stats != nullptr)
+                        {
+                            stats->n_sector_cache_hits++;
+                            stats->n_sector_cache_hit_sectors += (unsigned)(io_len / _io_block_len);
+                        }
+                        char *buf1 = sector_cache.get(io_off);
+                        if (buf1 == nullptr)
+                            throw ANNException("Sector cache miss.", -1, __FUNCSIG__, __FILE__, __LINE__);
+                        bool split = (buf_off + _max_node_len > _io_block_len);
+                        char *buf2 = nullptr;
+                        if (split)
+                        {
+                            if (buf_off + _max_node_len > 2 * _io_block_len)
+                            {
+                                throw ANNException("Node spans more than two IO blocks.", -1, __FUNCSIG__, __FILE__,
+                                                   __LINE__);
+                            }
+                            buf2 = sector_cache.get(io_off + _io_block_len);
+                            if (buf2 == nullptr)
+                                throw ANNException("Sector cache miss.", -1, __FUNCSIG__, __FILE__, __LINE__);
+                        }
+                        cached_frontier_nhoods.push_back(
+                            NodeReadBuf{(uint32_t)node_id, io_off, buf_off, io_len, buf1, buf2, split});
+                        continue;
+                    }
+                }
+                frontier_read_infos.push_back(
+                    NodeReadInfo{(uint32_t)node_id, io_off, io_len, buf_off, 0, nullptr, 0});
             }
-            std::sort(sector_groups.begin(), sector_groups.end());
 
-            // read sectors
-            for (size_t i = 0; i < sector_groups.size();) 
+            // sort by io_offset for merge
+            std::vector<size_t> order(frontier_read_infos.size());
+            for (size_t i = 0; i < order.size(); ++i)
+                order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return frontier_read_infos[a].io_offset < frontier_read_infos[b].io_offset;
+            });
+
+            bool do_merge = frontier_read_infos.size() >= 4;
+            if (!do_merge)
             {
-                uint64_t current_sector_id = sector_groups[i].first;
-                
-                // skip nodes from the same sector
-                while(i < sector_groups.size() && sector_groups[i].first == current_sector_id) {
-                    ++i;
+                for (size_t i = 1; i < order.size(); ++i)
+                {
+                    auto &prev = frontier_read_infos[order[i - 1]];
+                    auto &cur = frontier_read_infos[order[i]];
+                    if (cur.io_offset <= prev.io_offset + prev.io_len)
+                    {
+                        do_merge = true;
+                        break;
+                    }
                 }
+            }
 
-                // if hit local cache, no io request
-                auto hit = local_sector_cache.find(current_sector_id);
-                if (hit != local_sector_cache.end()) {
-                    frontier_nhoods.push_back({current_sector_id, hit->second.data()});
-                    continue;
+            struct MergedRead
+            {
+                uint64_t io_offset;
+                uint64_t io_len;
+                char *buf;
+            };
+            std::vector<MergedRead> merged_reads;
+            merged_reads.reserve(frontier_read_infos.size());
+
+            if (do_merge)
+            {
+                // first pass: compute merged windows
+                bool has_cur = false;
+                uint64_t cur_off = 0, cur_len = 0;
+                for (size_t idx : order)
+                {
+                    auto &info = frontier_read_infos[idx];
+                    if (!has_cur)
+                    {
+                        cur_off = info.io_offset;
+                        cur_len = info.io_len;
+                        has_cur = true;
+                        continue;
+                    }
+                    uint64_t cur_end = cur_off + cur_len;
+                    if (info.io_offset <= cur_end)
+                    {
+                        uint64_t new_end = info.io_offset + info.io_len;
+                        if (new_end > cur_end)
+                            cur_len = new_end - cur_off;
+                    }
+                    else
+                    {
+                        merged_reads.push_back(MergedRead{cur_off, cur_len, nullptr});
+                        cur_off = info.io_offset;
+                        cur_len = info.io_len;
+                    }
                 }
+                if (has_cur)
+                    merged_reads.push_back(MergedRead{cur_off, cur_len, nullptr});
+            }
+            else
+            {
+                for (size_t idx : order)
+                {
+                    auto &info = frontier_read_infos[idx];
+                    merged_reads.push_back(MergedRead{info.io_offset, info.io_len, nullptr});
+                }
+            }
 
-                // 分配 scratch 内存位置
-                char* dest_buffer = sector_scratch + sector_scratch_idx * num_sectors_per_node * defaults::SECTOR_LEN;
-                
-                frontier_nhoods.push_back({current_sector_id, dest_buffer});
-                frontier_read_reqs.emplace_back(
-                    current_sector_id * defaults::SECTOR_LEN,
-                    read_len, 
-                    dest_buffer
-                );
-                
-                miss_sectors.push_back({current_sector_id, dest_buffer});
+            // ensure scratch capacity for merged reads
+            size_t total_read_bytes = 0;
+            for (auto &mr : merged_reads)
+                total_read_bytes += (size_t)mr.io_len;
+            query_scratch->ensure_sector_capacity(total_read_bytes);
+            sector_scratch = query_scratch->sector_scratch;
+            sector_scratch_idx = 0;
 
-                if (stats != nullptr) {
-                    stats->n_4k += num_sectors_per_node;
+            // allocate buffers per merged read and build read requests
+            read_to_nodes.resize(merged_reads.size());
+            for (size_t i = 0; i < merged_reads.size(); ++i)
+            {
+                auto &mr = merged_reads[i];
+                mr.buf = sector_scratch + sector_scratch_idx;
+                frontier_read_reqs.emplace_back(mr.io_offset, mr.io_len, mr.buf);
+                sector_scratch_idx += mr.io_len;
+
+                if (stats != nullptr)
+                {
+                    stats->n_4k += mr.io_len / _io_block_len;
                     stats->n_ios++;
                 }
                 num_ios++;
-                sector_scratch_idx++;
+            }
+
+            // assign each node to its merged buffer
+            size_t cur_merge = 0;
+            for (size_t idx : order)
+            {
+                auto &info = frontier_read_infos[idx];
+                while (cur_merge < merged_reads.size() &&
+                       info.io_offset >= merged_reads[cur_merge].io_offset + merged_reads[cur_merge].io_len)
+                {
+                    cur_merge++;
+                }
+                if (cur_merge >= merged_reads.size())
+                {
+                    throw ANNException("Merged IO assignment failed.", -1, __FUNCSIG__, __FILE__, __LINE__);
+                }
+                auto &mr = merged_reads[cur_merge];
+                info.buf = mr.buf;
+                info.merged_buf_offset = (info.io_offset - mr.io_offset) + info.buf_offset;
+                info.buf_len = mr.io_len;
+                read_to_nodes[cur_merge].push_back(idx);
+            }
+
+            // build frontier_nhoods in original order
+            for (auto &info : frontier_read_infos)
+            {
+                frontier_nhoods.push_back(
+                    NodeReadBuf{info.node_id, info.io_offset, info.merged_buf_offset, info.buf_len, info.buf, nullptr,
+                                false});
             }
         }
 
@@ -1573,13 +1779,20 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             {
                 stats->io_us += (float)io_timer.elapsed();
             }
+        }
 
-            // fill the cache with read data
-            for (const auto& ms : miss_sectors) 
+        // populate sector cache from reads
+        if (enable_sector_cache)
+        {
+            for (auto &read_req : frontier_read_reqs)
             {
-                auto& buf = local_sector_cache[ms.first];
-                buf.resize((size_t)read_len);
-                std::memcpy(buf.data(), ms.second, (size_t)read_len);
+                uint64_t io_off = read_req.offset;
+                uint64_t io_len = read_req.len;
+                char *buf = (char *)read_req.buf;
+                for (uint64_t off = 0; off < io_len; off += _io_block_len)
+                {
+                    sector_cache.put(io_off + off, buf + off);
+                }
             }
         }
         
@@ -1634,6 +1847,112 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 }
             }
         }
+        auto process_frontier_node = [&](NodeReadBuf &frontier_nhood) {
+            if (frontier_nhood.buf_offset + _max_node_len > frontier_nhood.buf_len)
+            {
+                diskann::cerr << "node read OOB: node_id=" << frontier_nhood.node_id
+                              << " io_offset=" << frontier_nhood.io_offset
+                              << " buf_offset=" << frontier_nhood.buf_offset
+                              << " buf_len=" << frontier_nhood.buf_len
+                              << " max_node_len=" << _max_node_len << std::endl;
+                throw ANNException("node buffer overflow", -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
+            auto read_bytes = [&](uint64_t off, void *dst, size_t len) {
+                uint64_t start = frontier_nhood.buf_offset + off;
+                if (!frontier_nhood.split || start + len <= _io_block_len)
+                {
+                    memcpy(dst, frontier_nhood.buf1 + start, len);
+                    return;
+                }
+                if (start >= _io_block_len)
+                {
+                    uint64_t off2 = start - _io_block_len;
+                    memcpy(dst, frontier_nhood.buf2 + off2, len);
+                    return;
+                }
+                uint64_t first_len = _io_block_len - start;
+                memcpy(dst, frontier_nhood.buf1 + start, first_len);
+                memcpy((char *)dst + first_len, frontier_nhood.buf2, len - first_len);
+            };
+
+            uint32_t target_node = frontier_nhood.node_id;
+
+            // coords
+            read_bytes(0, data_buf, _disk_bytes_per_point);
+
+            // degree
+            uint32_t nnbrs_u32 = 0;
+            read_bytes(_disk_bytes_per_point, &nnbrs_u32, sizeof(uint32_t));
+            uint64_t nnbrs = (uint64_t)nnbrs_u32;
+            if (nnbrs > _max_degree)
+            {
+                diskann::cerr << "nnbrs overflow: node_id=" << target_node << " io_offset=" << frontier_nhood.io_offset
+                              << " nnbrs_u32=" << nnbrs_u32 << std::endl;
+                throw ANNException("nnbrs exceeds max_degree; possible corrupt read.", -1, __FUNCSIG__, __FILE__,
+                                   __LINE__);
+            }
+
+            // neighbors
+            std::vector<uint32_t> nbrs_tmp;
+            nbrs_tmp.resize((size_t)nnbrs);
+            if (nnbrs > 0)
+            {
+                read_bytes(_disk_bytes_per_point + sizeof(uint32_t), nbrs_tmp.data(),
+                           nnbrs * sizeof(uint32_t));
+            }
+
+            if (enable_id_convert)
+            {
+                uint32_t original_node_id = 0;
+                uint64_t old_id_off = _disk_bytes_per_point + sizeof(uint32_t) * (_max_degree + 1);
+                read_bytes(old_id_off, &original_node_id, sizeof(uint32_t));
+                local_new_to_old[target_node] = original_node_id;
+            }
+
+            float cur_expanded_dist;
+            if (!_use_disk_index_pq)
+            {
+                cur_expanded_dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+            }
+            else
+            {
+                if (metric == diskann::Metric::INNER_PRODUCT)
+                    cur_expanded_dist = _disk_pq_table.inner_product(query_float, (uint8_t *)data_buf);
+                else
+                    cur_expanded_dist = _disk_pq_table.l2_distance(query_float, (uint8_t *)data_buf);
+            }
+
+            full_retset.push_back(Neighbor(target_node, cur_expanded_dist));
+            // compute node_nbrs <-> query dist in PQ space
+            cpu_timer.reset();
+            compute_dists(nbrs_tmp.data(), nnbrs, dist_scratch);
+            if (stats != nullptr)
+            {
+                stats->n_cmps += (uint32_t)nnbrs;
+                stats->cpu_us += (float)cpu_timer.elapsed();
+            }
+
+            for (uint64_t m = 0; m < nnbrs; m++)
+            {
+                unsigned id = nbrs_tmp[m];
+                if (!visited.insert(id).second)
+                    continue;
+
+                float dist = dist_scratch[m];
+                Neighbor nn(id, dist);
+                retset.insert(nn);
+            }
+        };
+
+        // process cached sector hits first
+        if (enable_sector_cache)
+        {
+            for (auto &frontier_nhood : cached_frontier_nhoods)
+            {
+                process_frontier_node(frontier_nhood);
+            }
+        }
+
 #ifdef USE_BING_INFRA
         // process each frontier nhood - compute distances to unvisited nodes
         int completedIndex = -1;
@@ -1643,95 +1962,18 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         while (requestCount > 0 && getNextCompletedRequest(reader, ctx, requestCount, completedIndex))
         {
             assert(completedIndex >= 0);
-            auto &frontier_nhood = frontier_nhoods[completedIndex];
             (*ctx.m_pRequestsStatus)[completedIndex] = IOContext::PROCESS_COMPLETE;
+            for (auto node_idx : read_to_nodes[completedIndex])
+            {
+                auto &frontier_nhood = frontier_nhoods[node_idx];
 #else
         for (auto &frontier_nhood : frontier_nhoods)
         {
 #endif
-            char *sector_buf = frontier_nhood.second;
-            uint64_t sector_id = frontier_nhood.first;
-            
-            //only process target nodes
-            std::vector<uint32_t> target_nodes;
-            for(auto& pair : sector_groups) {
-                if(pair.first == sector_id) target_nodes.push_back(pair.second);
+            process_frontier_node(frontier_nhood);
+#ifdef USE_BING_INFRA
             }
-            
-            if (!target_nodes.empty()) 
-            {
-                for (uint32_t target_node : target_nodes)
-                {
-                    char *node_disk_buf = offset_to_node(frontier_nhood.second, target_node);
-
-                    uint32_t *node_buf = offset_to_node_nhood(node_disk_buf);
-                    uint64_t nnbrs = (uint64_t)(*node_buf);
-                    uint32_t *node_nbrs = (node_buf + 1);
-
-                    T *node_fp_coords = offset_to_node_coords(node_disk_buf);
-
-                    if (enable_id_convert)
-                    {
-                        uint32_t *old_id_buf = node_nbrs + _max_degree;
-                        uint32_t original_node_id = *old_id_buf;
-                        local_new_to_old[target_node] = original_node_id;
-                    }
-
-                    memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
-
-                    float cur_expanded_dist;
-                    if (!_use_disk_index_pq)
-                    {
-                        cur_expanded_dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
-                    }
-                    else
-                    {
-                        if (metric == diskann::Metric::INNER_PRODUCT)
-                            cur_expanded_dist = _disk_pq_table.inner_product(query_float, (uint8_t *)data_buf);
-                        else
-                            cur_expanded_dist = _disk_pq_table.l2_distance(query_float, (uint8_t *)data_buf);
-                    }
-
-                    full_retset.push_back(Neighbor(target_node, cur_expanded_dist));                  
-                    // compute node_nbrs <-> query dist in PQ space
-                    cpu_timer.reset();
-                    compute_dists(node_nbrs, nnbrs, dist_scratch);
-                    if (stats != nullptr)
-                    {
-                        stats->n_cmps += (uint32_t)nnbrs;
-                        stats->cpu_us += (float)cpu_timer.elapsed();
-                    }
-
-                    cpu_timer.reset();
-                    // process prefetch-ed nhood
-                    for (uint64_t m = 0; m < nnbrs; ++m)
-                    {
-                        uint32_t id = node_nbrs[m];
-                        if (visited.insert(id).second)
-                        {
-                            if (!use_filter && _dummy_pts.find(id) != _dummy_pts.end())
-                                continue;
-
-                            if (use_filter && !(point_has_label(id, filter_label)) &&
-                                (!_use_universal_label || !point_has_label(id, _universal_filter_label)))
-                                continue;
-                            cmps++;
-                            float dist = dist_scratch[m];
-                            if (stats != nullptr)
-                            {
-                                stats->n_cmps++;
-                            }
-
-                            Neighbor nn(id, dist);
-                            retset.insert(nn);
-                        }
-                    }
-                }
-            }
-            if (stats != nullptr)
-            {
-                stats->cpu_us += (float)cpu_timer.elapsed();
-            }
+#endif
         }
         hops++;
     }
